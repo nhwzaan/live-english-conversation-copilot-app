@@ -31,7 +31,7 @@ def _fmt(v: Any) -> str:
 
 def _empty(v: Any) -> bool:
     if isinstance(v, dict):
-        return all(_empty(x) for x in v.values())
+        return all(_empty(x) for k, x in v.items() if not str(k).startswith("_"))
     if isinstance(v, list):
         return not any(str(x).strip() for x in v)
     return not str(v).strip()

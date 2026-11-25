@@ -18,5 +18,30 @@
     "third-person -s",
     "word order in questions"
   ],
-  "style_preferences": "Short, natural, spoken-style replies. Prefer friendly-professional. Avoid textbook phrasing and idioms that are too British."
+  "style_preferences": "Short, natural, spoken-style replies. Prefer friendly-professional. Avoid textbook phrasing and idioms that are too British.",
+  "personal_context": {
+    "_comment": "Example persona (fictional). Full answers to open questions may ONLY use facts from here; anything missing becomes [fill in your own detail]. Share as much or as little as you like; empty fields are skipped.",
+    "places_traveled": [
+      "Da Lat for a long weekend (cool weather, coffee, pine forests)",
+      "Bangkok once for a tech conference",
+      "Japan in 2024: Osaka and Kyoto, one week in spring"
+    ],
+    "travel_favorites": "Kyoto - quiet temples early in the morning; want to go to Korea next",
+    "hobbies_and_interests": [
+      "badminton on Sunday mornings",
+      "building small side projects with LLMs",
+      "learning to cook Japanese curry"
+    ],
+    "food": {
+      "likes": ["bun cha", "pho bo", "ramen", "iced coffee with condensed milk"],
+      "dislikes": ["very sweet desserts", "blue cheese"]
+    },
+    "family_and_pets": "Lives with a partner in Hanoi; has a cat named Mochi",
+    "takes": {
+      "ai_replacing_jobs": "AI changes the job more than it replaces it; juniors who only copy-paste will struggle, people who understand the system will be fine",
+      "remote_work": "Loves remote for focus time, but misses whiteboard sessions; one office day a week would be ideal",
+      "living_in_vietnam": "Cost of living and food are great, traffic and air quality in winter are the downside",
+      "weekend_work": "Tries hard not to check Slack on weekends"
+    }
+  }
 }

@@ -39,6 +39,19 @@ copy profile.example.json profile.json
    <https://ai.google.dev/gemini-api/docs/rate-limits> for your free-tier quota.
 3. **Edit `profile.json`** (gitignored) with your role, topics, English level, overused phrases
    and grammar weak points. It is re-read at the start of every session.
+4. **Fill in `personal_context`** in the same file: places you've traveled and favorites, hobbies,
+   food likes and dislikes, family and pets (share only what you want), and `takes` (your
+   real opinions on topics that keep coming up, such as AI replacing jobs, remote work, or
+   living in Vietnam). See `profile.example.json` for a filled-in example.
+
+   **The richer `personal_context` is, the better the answers to open-ended questions.** For
+   "where have you traveled?" or "what do you think about X?", the app shows one short reply
+   plus a full answer: a direct answer, then a concrete detail, then your opinion, and
+   sometimes a question back. The full answer may only use facts from this section. When a
+   fact is missing, the answer includes a highlighted **[fill in your own detail]** for you to
+   complete as you speak. Expect some generic filler around those markers (the model
+   occasionally adds vague claims), so the fix is to fill this section in rather than rely on
+   the markers.
 
 The env template is named `example.env` rather than `.env.example`. The org's Claude Code
 policy blocks tools from touching `.env.*` files. Rename it if you prefer.
