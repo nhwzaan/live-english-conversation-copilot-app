@@ -263,6 +263,14 @@ _S_LINE = re.compile(r"^\W*(S\s*\d|L)\W*:\s*(.+)$", re.I)
 _TONES = ("casual", "neutral", "formal")
 
 
+_QUOTES = " \"'“”‘’`"
+
+
+def _unquote(s: str) -> str:
+    """Some models (e.g. gpt-oss on Groq) wrap fields, or the whole line, in quotes."""
+    return s.strip().strip(_QUOTES).strip()
+
+
 def parse_line(line: str) -> dict[str, Any] | None:
     line = line.strip().replace("**", "")
     if not line:
@@ -270,13 +278,13 @@ def parse_line(line: str) -> dict[str, Any] | None:
     if m := _K_LINE.match(line):
         return {"type": "kind", "kind": "open" if m.group(1).lower() == "open" else "quick"}
     if m := _T_LINE.match(line):
-        return {"type": "translation", "vi": m.group(1).strip()}
+        return {"type": "translation", "vi": _unquote(m.group(1))}
     if m := _S_LINE.match(line):
         long = m.group(1).upper() == "L"
-        parts = [p.strip() for p in m.group(2).split("|")]
-        en = parts[0].strip('"')
+        parts = [_unquote(p) for p in m.group(2).split("|")]
+        en = parts[0]
         if long:  # full answer: one sentence group per line, so it's skimmable while speaking
-            en = "\n".join(p.strip() for p in en.split("//") if p.strip())
+            en = "\n".join(_unquote(p) for p in en.split("//") if _unquote(p))
         if not en:
             return None
         vi = parts[1] if len(parts) > 1 else ""
