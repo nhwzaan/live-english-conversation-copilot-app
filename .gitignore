@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- live copilot app ---
+# personal profile (commit profile.example.json instead)
+profile.json
+# local session history
+data/
+# self-signed TLS cert for LAN/phone use
+certs/

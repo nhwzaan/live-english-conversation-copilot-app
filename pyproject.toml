@@ -1,0 +1,12 @@
+[project]
+name = "live-english-copilot"
+version = "0.1.0"
+description = "Live English conversation copilot: real-time EN->VI transcript and reply suggestions"
+requires-python = ">=3.12"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC"]

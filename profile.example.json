@@ -1,0 +1,22 @@
+{
+  "_comment": "Copy to profile.json (gitignored) and describe yourself. Everything here goes into the LLM system prompt.",
+  "name": "Minh",
+  "native_language": "Vietnamese",
+  "role": "Software engineer at a B2B SaaS company, working with a mostly English-speaking remote team",
+  "work_context": "Daily stand-ups, sprint planning, code reviews over Teams, occasional customer demos with the product team",
+  "common_topics": [
+    "sprint status and blockers",
+    "API design, bugs, deployments, incidents",
+    "estimates and deadlines",
+    "weekend plans, food, travel, weather (small talk)"
+  ],
+  "english_level": "B1-B2: understands most things, but slow to respond and sometimes too formal",
+  "overused_phrases": ["I think that...", "Yes, yes", "Sorry for the late reply", "It's okay"],
+  "grammar_weak_points": [
+    "articles (a/the)",
+    "past tense in casual speech",
+    "third-person -s",
+    "word order in questions"
+  ],
+  "style_preferences": "Short, natural, spoken-style replies. Prefer friendly-professional. Avoid textbook phrasing and idioms that are too British."
+}

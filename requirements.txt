@@ -1,0 +1,7 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+websockets>=13
+azure-cognitiveservices-speech>=1.41
+openai>=1.50
+python-dotenv>=1.0
+cryptography>=42  # only used to generate the self-signed cert for phone/LAN use
