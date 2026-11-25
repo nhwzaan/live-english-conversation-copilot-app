@@ -41,6 +41,132 @@ def _words(s: str) -> list[str]:
     return _WORD.findall(s.lower())
 
 
+# Function words carry no signal for "is the user reading a suggestion out loud?"
+_STOPWORDS = frozenset(
+    [
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "so",
+        "to",
+        "of",
+        "in",
+        "on",
+        "at",
+        "for",
+        "with",
+        "from",
+        "by",
+        "about",
+        "as",
+        "into",
+        "than",
+        "then",
+        "is",
+        "am",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "do",
+        "does",
+        "did",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "should",
+        "may",
+        "might",
+        "must",
+        "shall",
+        "i",
+        "me",
+        "my",
+        "we",
+        "us",
+        "our",
+        "you",
+        "your",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "it",
+        "its",
+        "they",
+        "them",
+        "their",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "here",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "when",
+        "where",
+        "why",
+        "how",
+        "not",
+        "no",
+        "yes",
+        "yeah",
+        "just",
+        "really",
+        "very",
+        "too",
+        "also",
+        "all",
+        "any",
+        "some",
+        "more",
+        "most",
+        "much",
+        "many",
+        "one",
+        "ok",
+        "okay",
+        "well",
+        "oh",
+        "um",
+        "uh",
+        "like",
+        "get",
+        "got",
+        "go",
+        "going",
+        "gonna",
+        "let",
+        "i'm",
+        "it's",
+        "that's",
+        "i've",
+        "i'll",
+        "you're",
+        "we're",
+        "don't",
+    ]
+)
+
+
+def _content_words(s: str) -> set[str]:
+    return {w for w in _words(s) if w not in _STOPWORDS and len(w) > 1}
+
+
 _NEGATION = re.compile(r"\b(not|no|never|nothing|nobody)\b|n't\b")
 
 
@@ -210,11 +336,10 @@ class LiveSession:
         almost certainly the user reading it out. Otherwise assume the other person."""
         if self.force_speaker:
             return self.force_speaker
-        words = _words(text)
-        if len(words) >= 3:
+        uniq = _content_words(text)
+        if len(uniq) >= 2:
             cutoff = time.time() - SUGGESTION_MEMORY_S
             self.shown = [(t, w) for t, w in self.shown if t >= cutoff]
-            uniq = set(words)
             for _, sw in self.shown:
                 if len(uniq & sw) / len(uniq) >= 0.6:
                     return "me"
@@ -363,7 +488,11 @@ class LiveSession:
                         stamps.setdefault("s1_srv", llm.now_ms())
                         if item["index"] == 1:
                             stamps["s2_srv"] = llm.now_ms()
-                    self.shown.append((time.time(), set(_words(item["en"]))))
+                    # One entry per part: a full answer is long enough to contain most of
+                    # any sentence's words, but the user reads it out part by part.
+                    for part in item["en"].split("\n"):
+                        if words := _content_words(part):
+                            self.shown.append((time.time(), words))
                     count += 1
                     db.add_suggestion(
                         self.sid, turn_id, batch, item["index"], item["en"], item["vi"],
