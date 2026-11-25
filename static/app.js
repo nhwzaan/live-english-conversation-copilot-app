@@ -1,0 +1,427 @@
+// Live English Copilot — live view (browser STT -> WebSocket -> transcript + suggestions) and router.
+import { renderHistory } from "./history.js";
+import { createSTT, sttSupported } from "./stt.js";
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+// ---------------------------------------------------------------- state
+const S = {
+  running: false,
+  ws: null,
+  sessionId: null,
+  reconnectAttempt: 0,
+  reconnectTimer: null,
+  pingTimer: null,
+  rtt: null,
+  outbox: [], // utterances queued while the socket is down
+  stt: null,
+  sttState: "idle",
+  sttDetail: "",
+  wakeLock: null,
+  batch: null,
+  rateLimitedUntil: 0,
+  forceMe: false,
+};
+
+// ---------------------------------------------------------------- status pill
+function setStatus(state, text) {
+  $("#status").dataset.state = state;
+  $("#status-text").textContent = text;
+}
+function refreshStatus() {
+  if (!S.running) return setStatus("idle", "Idle");
+  if (!S.ws || S.ws.readyState !== WebSocket.OPEN) return setStatus("warn", "Reconnecting…");
+  if (S.sttState === "error") return setStatus("err", "Mic/STT error");
+  if (Date.now() < S.rateLimitedUntil) return setStatus("warn", "Rate limited, wait a moment");
+  if (S.sttState === "restarting") return setStatus("warn", "Mic restarting…");
+  setStatus("ok", S.rtt != null ? `Live · ${S.rtt} ms` : "Live");
+}
+
+// ---------------------------------------------------------------- websocket
+function wsUrl() {
+  return `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+}
+
+function connect() {
+  clearTimeout(S.reconnectTimer);
+  if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) return;
+  const ws = new WebSocket(wsUrl());
+  S.ws = ws;
+  refreshStatus();
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "hello", session_id: S.sessionId }));
+  };
+  ws.onmessage = (ev) => handle(JSON.parse(ev.data));
+  ws.onclose = () => {
+    if (S.ws !== ws) return;
+    clearInterval(S.pingTimer);
+    if (S.running) scheduleReconnect();
+    refreshStatus();
+  };
+  ws.onerror = () => {}; // onclose follows
+}
+
+function scheduleReconnect() {
+  clearTimeout(S.reconnectTimer);
+  const delay = Math.min(8000, 500 * 2 ** S.reconnectAttempt++);
+  S.reconnectTimer = setTimeout(connect, delay);
+}
+
+function isOpen() {
+  return S.ws && S.ws.readyState === WebSocket.OPEN && S.sessionId;
+}
+
+function send(obj) {
+  if (isOpen()) S.ws.send(JSON.stringify(obj));
+}
+
+function sendUtterance(msg) {
+  if (isOpen()) S.ws.send(JSON.stringify(msg));
+  else S.outbox.push(msg); // flushed after the next "session" message
+}
+
+function startPing() {
+  clearInterval(S.pingTimer);
+  const ping = () => send({ type: "ping", t: performance.now() });
+  ping();
+  S.pingTimer = setInterval(ping, 3000);
+}
+
+// ---------------------------------------------------------------- message handling
+function handle(m) {
+  switch (m.type) {
+    case "session":
+      S.sessionId = m.session_id;
+      S.reconnectAttempt = 0;
+      if (S.forceMe) send({ type: "force_speaker", speaker: "me" });
+      for (const u of S.outbox.splice(0)) S.ws.send(JSON.stringify(u));
+      startPing();
+      if (!m.llm_configured) showNotice("GEMINI_API_KEY is not set: no translation or suggestions.");
+      break;
+    case "pong":
+      S.rtt = Math.round(performance.now() - m.t);
+      break;
+    case "turn":
+      renderTurn(m);
+      break;
+    case "translation":
+      renderTranslation(m.turn_id, m.vi, m.partial);
+      break;
+    case "speaker_set":
+      setTurnSpeaker(m.turn_id, m.speaker);
+      break;
+    case "suggestions_start":
+      startBatch(m);
+      break;
+    case "suggestion_partial":
+      if (m.batch === S.batch) renderCard(m.index, { en: m.en, streaming: true });
+      break;
+    case "suggestion":
+      if (m.batch === S.batch) renderCard(m.index, m);
+      break;
+    case "suggestions_done":
+      if (m.batch === S.batch) finishBatch(m);
+      break;
+    case "rate_limited":
+      onRateLimited(m);
+      break;
+    case "error":
+      showNotice(m.message);
+      break;
+  }
+  refreshStatus();
+}
+
+function onRateLimited(m) {
+  const secs = Math.ceil(m.retry_in || 5);
+  S.rateLimitedUntil = Date.now() + secs * 1000;
+  if (m.gave_up) {
+    showNotice(`Gemini free-tier rate limit. Wait ~${secs}s; the next utterance will try again.`);
+  } else {
+    $("#sugg-meta").textContent = `rate limited, retrying in ${secs}s…`;
+  }
+}
+
+// ---------------------------------------------------------------- transcript rendering
+const transcript = () => $("#transcript");
+let partialEl = null;
+
+function nearBottom(node) {
+  return node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+}
+function withAutoScroll(fn) {
+  const t = transcript();
+  const stick = nearBottom(t);
+  fn();
+  if (stick) t.scrollTop = t.scrollHeight;
+}
+
+function renderPartial(text) {
+  $("#transcript-empty")?.remove();
+  withAutoScroll(() => {
+    if (!partialEl) {
+      partialEl = el("div", "turn partial");
+      partialEl.append(el("div", "en"));
+    }
+    transcript().append(partialEl); // always last
+    partialEl.querySelector(".en").textContent = text;
+  });
+}
+
+function clearPartial() {
+  partialEl?.remove();
+  partialEl = null;
+}
+
+function turnNode(id) {
+  return transcript().querySelector(`[data-turn="${id}"]`);
+}
+
+function renderTurn(m) {
+  $("#transcript-empty")?.remove();
+  withAutoScroll(() => {
+    let node = turnNode(m.turn_id);
+    if (!node) {
+      node = el("div", "turn");
+      node.dataset.turn = m.turn_id;
+      const meta = el("div", "meta");
+      const chip = el("button", "chip");
+      chip.type = "button";
+      chip.title = "Tap to switch who said this";
+      chip.onclick = () => {
+        const next = node.dataset.speaker === "me" ? "them" : "me";
+        setTurnSpeaker(m.turn_id, next);
+        send({ type: "set_speaker", turn_id: m.turn_id, speaker: next });
+      };
+      meta.append(chip);
+      node.append(meta, el("div", "en"), el("div", "vi"));
+      transcript().append(node);
+      if (partialEl) transcript().append(partialEl); // keep partial below finished turns
+    }
+    node.querySelector(".en").textContent = m.en;
+    setTurnSpeaker(m.turn_id, m.speaker, node);
+  });
+}
+
+function renderTranslation(turnId, vi, partial) {
+  const node = turnNode(turnId);
+  if (!node) return;
+  const v = node.querySelector(".vi");
+  v.textContent = vi;
+  v.classList.toggle("pending", !!partial);
+}
+
+function setTurnSpeaker(turnId, speaker, node) {
+  node ??= turnNode(turnId);
+  if (!node) return;
+  node.dataset.speaker = speaker;
+  node.classList.toggle("me", speaker === "me");
+  node.querySelector(".chip").textContent = speaker === "me" ? "Me" : "Them";
+}
+
+// ---------------------------------------------------------------- suggestion cards
+const sugg = () => $("#suggestions");
+
+function startBatch(m) {
+  S.batch = m.batch;
+  const en = turnNode(m.turn_id)?.querySelector(".en");
+  $("#sugg-for").classList.remove("error");
+  $("#sugg-for").textContent = en ? `Re: “${en.textContent}”` : "";
+  $("#sugg-meta").textContent = "thinking…";
+  sugg().replaceChildren();
+  for (let i = 0; i < 3; i++) {
+    const sk = el("div", "card skeleton");
+    sk.dataset.index = i;
+    sk.append(el("div", "bar"), el("div", "bar"));
+    sk.lastChild.style.width = "60%";
+    sugg().append(sk);
+  }
+}
+
+function renderCard(index, s) {
+  let card = sugg().querySelector(`[data-index="${index}"]`);
+  if (!card || card.classList.contains("skeleton")) {
+    const fresh = el("button", "card");
+    fresh.type = "button";
+    fresh.dataset.index = index;
+    fresh.append(el("span", "tone"), el("span", "en"), el("span", "vi"));
+    fresh.onclick = () => {
+      const was = fresh.classList.contains("picked");
+      sugg().querySelectorAll(".picked").forEach((c) => c.classList.remove("picked"));
+      if (!was) fresh.classList.add("picked");
+    };
+    if (card) card.replaceWith(fresh);
+    else sugg().append(fresh);
+    card = fresh;
+  }
+  card.classList.toggle("streaming", !!s.streaming);
+  card.querySelector(".en").textContent = s.en || "";
+  if (s.vi != null) card.querySelector(".vi").textContent = s.vi;
+  const tone = card.querySelector(".tone");
+  tone.textContent = s.tone || "";
+  tone.className = `tone ${s.tone || ""}`;
+}
+
+function finishBatch(m) {
+  sugg().querySelectorAll(".skeleton").forEach((n) => n.remove());
+  sugg().querySelectorAll(".streaming").forEach((n) => n.classList.remove("streaming"));
+  if (m.cancelled || m.first_ms == null) {
+    if ($("#sugg-meta").textContent === "thinking…") $("#sugg-meta").textContent = "";
+    if (!sugg().children.length && !m.cancelled) {
+      sugg().append(el("p", "empty", "No suggestions this time."));
+    }
+    return;
+  }
+  const secs = (m.first_ms / 1000).toFixed(1);
+  $("#sugg-meta").textContent = `first in ${secs}s`;
+  $("#latency").textContent = `help started ${secs}s after they stopped`;
+}
+
+let noticeTimer;
+function showNotice(text) {
+  const n = $("#sugg-for");
+  n.textContent = text;
+  n.classList.add("error");
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => n.classList.remove("error"), 8000);
+}
+
+// ---------------------------------------------------------------- STT wiring
+function makeSTT() {
+  return createSTT("webspeech", {
+    lang: "en-US",
+    onPartial: (text) => renderPartial(text),
+    onFinal: (text, { tStart, tEnd }) => {
+      clearPartial();
+      sendUtterance({ type: "utterance", text, t_start: tStart, t_end: tEnd });
+    },
+    onState: (state, detail) => {
+      if (state === "mode") {
+        $("#stt-mode").textContent =
+          detail === "on-device" ? "STT on-device" : "STT via browser speech service";
+        return;
+      }
+      if (state === "speech") $("#hearing").dataset.on = "true";
+      if (state === "silence" || state === "stopped" || state === "restarting") {
+        $("#hearing").dataset.on = "false";
+      }
+      if (state === "fatal") {
+        showNotice(detail);
+        stop();
+        return;
+      }
+      if (state === "error") showNotice(detail);
+      if (["listening", "restarting", "error"].includes(state)) {
+        S.sttState = state;
+        S.sttDetail = detail || "";
+      }
+      refreshStatus();
+    },
+  });
+}
+
+async function keepAwake(on) {
+  try {
+    if (on && "wakeLock" in navigator) S.wakeLock = await navigator.wakeLock.request("screen");
+    else if (!on) {
+      await S.wakeLock?.release();
+      S.wakeLock = null;
+    }
+  } catch { /* not critical */ }
+}
+
+// ---------------------------------------------------------------- start / stop
+async function start() {
+  if (!window.isSecureContext) {
+    showNotice("Microphone needs HTTPS or localhost. See README (python run.py --https).");
+    return;
+  }
+  S.running = true;
+  S.sessionId = null;
+  S.outbox = [];
+  S.reconnectAttempt = 0;
+  S.rateLimitedUntil = 0;
+  transcript().replaceChildren();
+  sugg().replaceChildren(el("p", "empty", "Listening… suggestions appear after the other person speaks."));
+  $("#sugg-for").textContent = "";
+  $("#latency").textContent = "";
+  const btn = $("#start-btn");
+  btn.textContent = "Stop";
+  btn.classList.add("recording");
+  connect();
+  keepAwake(true);
+  S.stt = makeSTT();
+  await S.stt.start();
+}
+
+function stop() {
+  if (!S.running) return;
+  S.stt?.stop(); // flushes any half-finished utterance first
+  S.stt = null;
+  S.running = false;
+  clearTimeout(S.reconnectTimer);
+  clearInterval(S.pingTimer);
+  send({ type: "stop" });
+  const ws = S.ws;
+  S.ws = null;
+  setTimeout(() => ws?.close(), 500);
+  keepAwake(false);
+  clearPartial();
+  const btn = $("#start-btn");
+  btn.textContent = "Start";
+  btn.classList.remove("recording");
+  $("#hearing").dataset.on = "false";
+  if (S.sessionId) {
+    const link = el("a", null, "Review this session →");
+    link.href = `#/session/${S.sessionId}`;
+    const p = el("p", "empty");
+    p.append(link);
+    transcript().append(p);
+  }
+  S.sttState = "idle";
+  refreshStatus();
+}
+
+$("#start-btn").onclick = () => (S.running ? stop() : start());
+$("#me-toggle").onclick = (e) => {
+  S.forceMe = !S.forceMe;
+  e.currentTarget.setAttribute("aria-pressed", String(S.forceMe));
+  send({ type: "force_speaker", speaker: S.forceMe ? "me" : null });
+};
+
+if (!sttSupported("webspeech")) {
+  $("#unsupported").hidden = false;
+  $("#start-btn").disabled = true;
+  $("#me-toggle").disabled = true;
+}
+
+// Reconnect fast when the network or tab comes back.
+window.addEventListener("online", () => S.running && connect());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && S.running) {
+    connect();
+    keepAwake(true);
+  }
+});
+setInterval(refreshStatus, 1000);
+
+// ---------------------------------------------------------------- router
+function route() {
+  const h = location.hash || "#/live";
+  const live = h.startsWith("#/live");
+  $("#view-live").hidden = !live;
+  $("#view-history").hidden = live;
+  document.querySelectorAll("[data-nav]").forEach((a) =>
+    a.classList.toggle("active", live ? a.dataset.nav === "live" : a.dataset.nav === "history"),
+  );
+  if (!live) renderHistory($("#history-root"), h);
+}
+window.addEventListener("hashchange", route);
+route();

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1216">
+  <title>Live English Copilot</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/live">EN Copilot</a>
+    <nav>
+      <a href="#/live" data-nav="live">Live</a>
+      <a href="#/history" data-nav="history">History</a>
+    </nav>
+    <div id="status" class="status" data-state="idle" title="Connection status">
+      <span class="dot"></span><span id="status-text">Idle</span>
+    </div>
+  </header>
+
+  <div id="unsupported" class="banner" hidden>
+    Live listening needs <b>Chrome</b> or <b>Edge</b> (Web Speech API). This browser doesn't
+    support it. You can still browse <a href="#/history">History</a>.
+  </div>
+
+  <!-- LIVE VIEW -->
+  <main id="view-live" class="live">
+    <section class="pane transcript-pane" aria-label="Live transcript">
+      <div class="pane-head">
+        <h2>Transcript</h2>
+        <span id="latency" class="muted small"></span>
+      </div>
+      <div id="transcript" class="transcript">
+        <p class="empty" id="transcript-empty">
+          Press <b>Start</b> and let the conversation happen. English appears here with the
+          Vietnamese translation underneath. Tap <b>Them / Me</b> on a line to fix who spoke.
+        </p>
+      </div>
+    </section>
+
+    <section class="pane suggestions-pane" aria-label="Suggested replies">
+      <div class="pane-head">
+        <h2>Say this</h2>
+        <span id="sugg-meta" class="muted small"></span>
+      </div>
+      <div id="sugg-for" class="sugg-for muted small"></div>
+      <div id="suggestions" class="suggestions">
+        <p class="empty">Reply suggestions appear here when the other person finishes speaking.</p>
+      </div>
+    </section>
+
+    <footer class="controls">
+      <button id="me-toggle" class="btn ghost" aria-pressed="false"
+              title="Force everything heard to count as your own speech">I'm speaking</button>
+      <div class="activity" aria-live="polite">
+        <span id="hearing" class="hearing" data-on="false"></span>
+        <span id="stt-mode" class="muted small"></span>
+      </div>
+      <button id="start-btn" class="btn primary big">Start</button>
+    </footer>
+  </main>
+
+  <!-- HISTORY VIEW -->
+  <main id="view-history" class="history" hidden>
+    <div id="history-root"></div>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
