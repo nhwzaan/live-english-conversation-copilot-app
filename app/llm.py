@@ -43,11 +43,22 @@ class RateLimited(Exception):
         self.retry_in = retry_in
 
 
-def _config(system: str, **kw: Any) -> types.GenerateContentConfig:
-    cfg = types.GenerateContentConfig(system_instruction=system, **kw)
-    if _thinking_supported and settings.gemini_thinking_level:
-        cfg.thinking_config = types.ThinkingConfig(thinking_level=settings.gemini_thinking_level)
-    return cfg
+def _thinking_config(level: str) -> types.ThinkingConfig | None:
+    """level: "off" | "minimal" | "low" | ... | "" / "default" (model's own setting).
+    Gemini 2.x: thinking_budget=0 turns thinking off. Gemini 3.x can't fully disable it, so
+    "off" maps to the lowest level, "minimal"."""
+    level = level.strip().lower()
+    if not _thinking_supported or level in ("", "default"):
+        return None
+    if settings.gemini_model.startswith("gemini-2"):
+        return types.ThinkingConfig(thinking_budget=0 if level in ("off", "minimal") else None)
+    return types.ThinkingConfig(thinking_level="minimal" if level == "off" else level)
+
+
+def _config(system: str, thinking: str, **kw: Any) -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=system, thinking_config=_thinking_config(thinking), **kw
+    )
 
 
 def _retry_delay(e: errors.APIError) -> float | None:
@@ -173,6 +184,7 @@ async def stream_reply_help(
             contents=prompt,
             config=_config(
                 LIVE_SYSTEM.format(profile=profile_as_text(profile)),
+                "off",  # live call: translate + suggest needs no reasoning; thinking = latency
                 temperature=0.7,
                 max_output_tokens=600,
             ),
@@ -265,6 +277,7 @@ async def summarize_session(profile: dict[str, Any], session: dict[str, Any]) ->
             contents="Transcript:\n" + "\n".join(lines),
             config=_config(
                 SUMMARY_SYSTEM.format(profile=profile_as_text(profile)),
+                settings.gemini_thinking_level,
                 temperature=0.3,
                 response_mime_type="application/json",
             ),

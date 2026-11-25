@@ -21,6 +21,8 @@ def _int(name: str, default: int) -> int:
 class Settings:
     gemini_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "") or "gemini-3.8-flash"
+    # Thinking level for the post-session summary only; the live call always runs with
+    # thinking off/minimal (see llm.stream_reply_help).
     gemini_thinking_level: str = os.getenv("GEMINI_THINKING_LEVEL", "low")
     turn_gap_ms: int = _int("TURN_GAP_MS", 1500)
     db_path: Path = ROOT / "data" / "sessions.db"
