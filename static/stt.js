@@ -2,7 +2,7 @@
 //
 //   const stt = createSTT("webspeech", {
 //     lang: "en-US",
-//     onPartial(text)                  // interim text of the utterance in progress
+//     onPartial(text, { tStart, tLastWord })  // interim text of the utterance in progress
 //     onFinal(text, { tStart, tEnd, tLastWord, tFinal })
 //                                      // utterance finished; epoch ms timestamps.
 //                                      // tLastWord = last time the interim text changed
@@ -106,7 +106,7 @@ class WebSpeechSTT {
         this.utterStart ??= Date.now();
         if (interim !== this.interim) this.lastChange = Date.now();
         this.interim = interim;
-        this.o.onPartial(interim);
+        this.o.onPartial(interim, { tStart: this.utterStart, tLastWord: this.lastChange });
       }
     };
 

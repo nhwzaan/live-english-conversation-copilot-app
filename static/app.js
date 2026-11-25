@@ -31,8 +31,14 @@ const S = {
   clockOffset: 0, // server clock - client clock (ms), from the lowest-RTT ping
   bestRtt: Infinity,
   uidSeq: 0,
-  timings: new Map(), // uid -> {a, b, e, f}
+  timings: new Map(), // uid -> {a, b, e, f, reported}
   batchUid: "",
+  // speculative firing: send a draft once the interim text is stable for specMs
+  specMs: 0,
+  curUid: null, // id of the utterance being spoken (assigned at its first interim)
+  curTurn: null, // {uid, turnId, base}: turn that already shows the current utterance
+  specTimer: null,
+  lastDraft: "",
 };
 const newUid = () => `${Date.now().toString(36)}-${++S.uidSeq}`;
 
@@ -109,6 +115,7 @@ function handle(m) {
   switch (m.type) {
     case "session":
       S.sessionId = m.session_id;
+      S.specMs = m.speculative_ms || 0;
       S.reconnectAttempt = 0;
       if (S.forceMe) send({ type: "force_speaker", speaker: "me" });
       for (const u of S.outbox.splice(0)) S.ws.send(JSON.stringify(u));
@@ -144,14 +151,17 @@ function handle(m) {
     case "suggestion":
       if (m.batch === S.batch) {
         renderCard(m.index, m);
-        if (stamp(m.uid || S.batchUid, "f")) reportTiming(m.uid || S.batchUid);
+        if (stamp(m.uid || S.batchUid, "f")) maybeReportTiming(m.uid || S.batchUid);
       }
       break;
     case "suggestions_done":
       if (m.batch === S.batch) {
         finishBatch(m);
         const t = S.timings.get(S.batchUid);
-        if (t && t.f == null && !m.cancelled) reportTiming(S.batchUid); // log even with no suggestion
+        if (t && t.f == null && !m.cancelled) {
+          t.noSugg = true; // log even when no suggestion came back
+          maybeReportTiming(S.batchUid);
+        }
       }
       break;
     case "rate_limited":
@@ -174,6 +184,16 @@ function stamp(uid, key) {
   return true;
 }
 
+// With speculation the first suggestion can render before the STT final arrives, so report
+// once both b (final) and f (first suggestion) are known.
+function maybeReportTiming(uid) {
+  const t = S.timings.get(uid);
+  if (t && !t.reported && t.b != null && (t.f != null || t.noSugg)) {
+    t.reported = true;
+    reportTiming(uid);
+  }
+}
+
 function reportTiming(uid) {
   const t = S.timings.get(uid);
   if (!t) return;
@@ -181,7 +201,6 @@ function reportTiming(uid) {
   send({
     type: "timing", uid,
     a: toServer(t.a), b: toServer(t.b), e: toServer(t.e), f: toServer(t.f),
-    spec: t.spec || null,
   });
   if (t.f != null) {
     S.lastTotal = t.f - (t.a ?? t.b);
@@ -217,6 +236,16 @@ function withAutoScroll(fn) {
 
 function renderPartial(text) {
   $("#transcript-empty")?.remove();
+  const cur = S.curTurn && S.curTurn.uid === S.curUid ? turnNode(S.curTurn.turnId) : null;
+  if (cur) {
+    // A draft already created this utterance's turn: keep updating it in place.
+    clearPartial();
+    withAutoScroll(() => {
+      cur.querySelector(".en").textContent = `${S.curTurn.base} ${text}`.trim();
+      cur.classList.add("live");
+    });
+    return;
+  }
   withAutoScroll(() => {
     if (!partialEl) {
       partialEl = el("div", "turn partial");
@@ -258,8 +287,10 @@ function renderTurn(m) {
       if (partialEl) transcript().append(partialEl); // keep partial below finished turns
     }
     node.querySelector(".en").textContent = m.en;
+    node.classList.toggle("live", m.final === false);
     setTurnSpeaker(m.turn_id, m.speaker, node);
   });
+  if (m.uid) S.curTurn = { uid: m.uid, turnId: m.turn_id, base: m.base || "" };
 }
 
 function renderTranslation(turnId, vi, partial) {
@@ -284,6 +315,12 @@ const sugg = () => $("#suggestions");
 function startBatch(m) {
   S.batch = m.batch;
   S.batchUid = m.uid || "";
+  const t = S.timings.get(S.batchUid);
+  if (t && !t.reported) {
+    // re-fired after a speculative miss: measure the call that actually answers
+    t.e = null;
+    t.f = null;
+  }
   const en = turnNode(m.turn_id)?.querySelector(".en");
   $("#sugg-for").classList.remove("error");
   $("#sugg-for").textContent = en ? `Re: “${en.textContent}”` : "";
@@ -350,13 +387,24 @@ function showNotice(text) {
 function makeSTT() {
   return createSTT("webspeech", {
     lang: "en-US",
-    onPartial: (text) => renderPartial(text),
+    onPartial: (text, { tStart, tLastWord }) => {
+      if (!S.curUid) {
+        S.curUid = newUid();
+        S.lastDraft = "";
+      }
+      renderPartial(text);
+      scheduleDraft(text, tStart, tLastWord);
+    },
     onFinal: (text, { tStart, tEnd, tLastWord, tFinal }) => {
+      clearTimeout(S.specTimer);
       clearPartial();
-      const uid = newUid();
-      S.timings.set(uid, { a: tLastWord, b: tFinal });
-      if (S.timings.size > 50) S.timings.delete(S.timings.keys().next().value);
+      const uid = S.curUid || newUid();
+      S.curUid = null;
+      const t = timingFor(uid);
+      t.a = tLastWord;
+      t.b = tFinal;
       sendUtterance({ type: "utterance", uid, text, t_start: tStart, t_end: tEnd });
+      maybeReportTiming(uid); // speculation may already have produced the suggestion
     },
     onState: (state, detail) => {
       if (state === "mode") {
@@ -383,6 +431,28 @@ function makeSTT() {
   });
 }
 
+function timingFor(uid) {
+  if (!S.timings.has(uid)) {
+    S.timings.set(uid, {});
+    if (S.timings.size > 50) S.timings.delete(S.timings.keys().next().value);
+  }
+  return S.timings.get(uid);
+}
+
+// Web Speech waits ~1 s of silence before its final result. Once the interim text has been
+// stable for specMs, send it as a draft so the server can start the LLM call early.
+function scheduleDraft(text, tStart, tLastWord) {
+  clearTimeout(S.specTimer);
+  if (!S.specMs) return;
+  const uid = S.curUid;
+  S.specTimer = setTimeout(() => {
+    if (uid !== S.curUid || text === S.lastDraft || !isOpen()) return;
+    S.lastDraft = text;
+    timingFor(uid).a = tLastWord;
+    send({ type: "draft", uid, text, t_start: tStart, t_last_word: tLastWord });
+  }, S.specMs);
+}
+
 async function keepAwake(on) {
   try {
     if (on && "wakeLock" in navigator) S.wakeLock = await navigator.wakeLock.request("screen");
@@ -407,6 +477,8 @@ async function start() {
   S.lastTotal = null;
   S.bestRtt = Infinity;
   S.timings.clear();
+  S.curUid = null;
+  S.curTurn = null;
   transcript().replaceChildren();
   sugg().replaceChildren(el("p", "empty", "Listening… suggestions appear after the other person speaks."));
   $("#sugg-for").textContent = "";

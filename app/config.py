@@ -25,6 +25,8 @@ class Settings:
     # thinking off/minimal (see llm.stream_reply_help).
     gemini_thinking_level: str = os.getenv("GEMINI_THINKING_LEVEL", "low")
     turn_gap_ms: int = _int("TURN_GAP_MS", 1500)
+    # Fire the LLM speculatively once the interim transcript is stable this long (0 = off).
+    speculative_ms: int = _int("SPECULATIVE_MS", 300)
     db_path: Path = ROOT / "data" / "sessions.db"
     profile_path: Path = ROOT / "profile.json"
     profile_example_path: Path = ROOT / "profile.example.json"

@@ -29,6 +29,9 @@ SENTENCES = [
     "Anyway, what's the weather like in Vietnam right now?",
 ]
 
+# In --spec mode, these drafts differ materially from the final -> exercises cancel + re-fire.
+MISS_DRAFTS = {5: "Anyway, what's the weather"}
+
 
 def now() -> float:
     return time.time() * 1000
@@ -39,52 +42,60 @@ async def run(url: str, final_delay: int, stable_ms: int, spec: bool, gap_s: flo
         await ws.send(json.dumps({"type": "hello"}))
         hello = json.loads(await ws.recv())
         print(f"session {hello['session_id']} model={hello.get('model')} spec={spec}")
+        stamps: dict[str, dict] = {}
+        done: dict[str, asyncio.Event] = {}
+        cur = {"uid": None, "batch": None}
+
+        async def reader() -> None:
+            # Timestamp messages the moment they arrive, like the browser renders them.
+            async for raw in ws:
+                m = json.loads(raw)
+                kind, t = m.get("type"), now()
+                st = stamps.get(cur["uid"] or "")
+                if kind == "suggestions_start" and m.get("uid") in stamps:
+                    cur["batch"] = m["batch"]
+                    st = stamps[m["uid"]]
+                    st.pop("e", None), st.pop("f", None)  # re-fire: measure the new call
+                elif kind == "translation" and st is not None:
+                    st.setdefault("e", t)
+                elif kind == "suggestion" and st is not None and m.get("batch") == cur["batch"]:
+                    st.setdefault("f", t)
+                elif kind == "suggestions_done" and m.get("batch") == cur["batch"]:
+                    if not m.get("cancelled") and cur["uid"] in done:
+                        done[cur["uid"]].set()
+                elif kind in ("rate_limited", "error"):
+                    print(f"  {cur['uid']}: {kind} {m.get('message') or m}")
+
+        rtask = asyncio.create_task(reader())
         for i, text in enumerate(SENTENCES[:n]):
             uid = f"bench{i + 1}"
+            cur["uid"], cur["batch"] = uid, None
+            stamps[uid], done[uid] = {}, asyncio.Event()
             t0 = now()
-            st = {"a": t0}
+            st = stamps[uid]
+            st["a"] = t0
+            msg = {"uid": uid, "text": text, "t_start": t0 - 2500, "t_last_word": t0}
             if spec:
                 await asyncio.sleep(stable_ms / 1000)
-                st["draft"] = now()
-                await ws.send(json.dumps({"type": "draft", "uid": uid, "text": text,
-                                          "t_start": t0 - 2500, "t_last_word": t0}))  # fmt: skip
+                draft = {**msg, "text": MISS_DRAFTS.get(i, text)}
+                await ws.send(json.dumps({"type": "draft", **draft}))
                 await asyncio.sleep((final_delay - stable_ms) / 1000)
             else:
                 await asyncio.sleep(final_delay / 1000)
             st["b"] = now()
-            await ws.send(json.dumps({"type": "utterance", "uid": uid, "text": text,
-                                      "t_start": t0 - 2500, "t_end": t0}))  # fmt: skip
-            batch = None
-            while True:
-                try:
-                    m = json.loads(await asyncio.wait_for(ws.recv(), 20))
-                except TimeoutError:
-                    print(f"  {uid}: timeout")
-                    break
-                kind = m.get("type")
-                if kind == "suggestions_start" and m.get("uid") == uid:
-                    batch = m["batch"]
-                elif kind == "translation" and not m.get("partial") and "e" not in st:
-                    st["e"] = now()
-                elif kind == "suggestion" and m.get("batch") == batch and "f" not in st:
-                    st["f"] = now()
-                elif kind == "rate_limited":
-                    print(f"  {uid}: rate limited {m}")
-                elif kind == "error":
-                    print(f"  {uid}: error {m.get('message')}")
-                elif (
-                    kind == "suggestions_done"
-                    and m.get("batch") == batch
-                    and not m.get("cancelled")
-                ):
-                    break
+            await ws.send(json.dumps({"type": "utterance", **msg, "t_end": t0}))
+            try:
+                await asyncio.wait_for(done[uid].wait(), 25)
+            except TimeoutError:
+                print(f"  {uid}: timeout")
             await ws.send(json.dumps({"type": "timing", "uid": uid, "a": st["a"], "b": st["b"],
-                                      "e": st.get("e"), "f": st.get("f"),
-                                      "spec": "bench" if spec else None}))  # fmt: skip
+                                      "e": st.get("e"), "f": st.get("f")}))  # fmt: skip
             f = st.get("f")
             print(f"  {uid}: a->f {f - st['a']:.0f} ms" if f else f"  {uid}: no suggestion")
             await asyncio.sleep(gap_s)
         await ws.send(json.dumps({"type": "stop"}))
+        await asyncio.sleep(0.3)
+        rtask.cancel()
 
 
 def main() -> None:

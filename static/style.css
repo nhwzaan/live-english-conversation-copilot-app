@@ -157,6 +157,7 @@ h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; margi
 .banner { padding: 12px var(--gutter); background: color-mix(in srgb, var(--warn) 22%, var(--surface)); border-bottom: 1px solid var(--border); }
 .banner a { color: inherit; }
 .turn .vi.pending { opacity: 0.6; }
+.turn.live .en { font-style: italic; opacity: 0.85; }
 
 @media (min-width: 900px) {
   .live {

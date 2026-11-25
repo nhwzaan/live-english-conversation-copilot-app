@@ -21,6 +21,8 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -39,6 +41,38 @@ def _words(s: str) -> list[str]:
     return _WORD.findall(s.lower())
 
 
+_NEGATION = re.compile(r"\b(not|no|never|nothing|nobody)\b|n't\b")
+
+
+def _norm(s: str) -> str:
+    return " ".join(_words(s.replace("\u2019", "'")))
+
+
+def material_change(fired: str, final: str) -> bool:
+    """Is the final transcript different enough from the speculative text that the in-flight
+    answer is wrong? Case, punctuation and contractions ("I am" / "I'm") don't count; extra
+    or different words do (character similarity < 0.9), and so does a flipped negation."""
+    a, b = _norm(fired), _norm(final)
+    if a == b:
+        return False
+    if bool(_NEGATION.search(a)) != bool(_NEGATION.search(b)):
+        return True
+    return SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.9
+
+
+@dataclass
+class Utterance:
+    """The utterance currently being spoken. Created by its first draft (speculative) or its
+    final, closed by its final."""
+
+    uid: str
+    turn_id: int
+    speaker: str
+    base: str  # turn text before this utterance (when it continues an earlier turn)
+    text: str
+    fired_text: str | None = None  # text the current LLM call was fired with
+
+
 class LiveSession:
     def __init__(self, ws: WebSocket):
         self.ws = ws
@@ -51,6 +85,7 @@ class LiveSession:
         self.turn_speaker = ""
         self.turn_en = ""
         self.turn_end_ms = 0.0
+        self.utt: Utterance | None = None
         # help (translation + suggestions)
         self.help_task: asyncio.Task | None = None
         self.shown: list[tuple[float, set[str]]] = []
@@ -94,6 +129,7 @@ class LiveSession:
                 "resumed": resumed,
                 "llm_configured": settings.llm_configured,
                 "model": settings.gemini_model,
+                "speculative_ms": settings.speculative_ms,
             }
         )
         log.info("Session %s %s", self.sid, "resumed" if resumed else "started")
@@ -125,18 +161,23 @@ class LiveSession:
 
     async def dispatch(self, cmd: dict[str, Any]) -> None:
         kind = cmd.get("type")
-        if kind == "utterance":
+        if kind in ("utterance", "draft"):
             now = llm.now_ms()
-            uid = str(cmd.get("uid") or "")
-            if uid:
-                self.timings[uid] = {"text": str(cmd["text"]), "recv": now}
-                while len(self.timings) > 50:
-                    self.timings.pop(next(iter(self.timings)))
-            await self.on_utterance(
-                str(cmd["text"]),
-                float(cmd.get("t_start") or now),
-                float(cmd.get("t_end") or now),
+            final = kind == "utterance"
+            uid = str(cmd.get("uid") or uuid.uuid4().hex[:8])
+            text = str(cmd["text"])
+            st = self.timings.setdefault(uid, {"text": text})
+            st.setdefault("draft" if not final else "recv", now)
+            if final:
+                st["recv"], st["text"] = now, text
+            while len(self.timings) > 50:
+                self.timings.pop(next(iter(self.timings)))
+            await self.on_text(
                 uid,
+                text,
+                float(cmd.get("t_start") or now),
+                float(cmd.get("t_end") or cmd.get("t_last_word") or now),
+                final,
             )
         elif kind == "timing":
             self.log_timing(cmd)
@@ -178,36 +219,63 @@ class LiveSession:
                     return "me"
         return "them"
 
-    async def on_utterance(self, text: str, t_start: float, t_end: float, uid: str = "") -> None:
+    async def on_text(self, uid: str, text: str, t_start: float, t_end: float, final: bool) -> None:
+        """Handles both speculative drafts (interim text stable for SPECULATIVE_MS) and finals.
+        The LLM is fired on the first draft; the final keeps that answer unless the text
+        changed materially, in which case the call is cancelled and fired again."""
         text = text.strip()
         if not text:
             return
-        speaker = self.guess_speaker(text)
-        new_turn = (
-            self.turn_id is None
-            or speaker != self.turn_speaker
-            or t_start - self.turn_end_ms > settings.turn_gap_ms
-        )
-        if new_turn:
-            self.turn_en, self.turn_speaker = text, speaker
-            self.turn_id = db.add_turn(self.sid, speaker, text, "")
-        else:
-            self.turn_en = f"{self.turn_en} {text}"
-            db.update_turn(self.turn_id, self.turn_en, None)
-        self.turn_end_ms = t_end
+        u = self.utt if self.utt and self.utt.uid == uid else None
+        if u is None:
+            # New utterance: place it in the current turn or start a new one.
+            speaker = self.guess_speaker(text)
+            new_turn = (
+                self.turn_id is None
+                or speaker != self.turn_speaker
+                or t_start - self.turn_end_ms > settings.turn_gap_ms
+            )
+            if new_turn:
+                self.turn_speaker, base = speaker, ""
+                self.turn_id = db.add_turn(self.sid, speaker, text, "")
+            else:
+                base = self.turn_en
+            u = self.utt = Utterance(uid, self.turn_id, speaker, base, text)
+        u.text = text
+        self.turn_en = f"{u.base} {text}".strip()
+        db.update_turn(u.turn_id, self.turn_en, None)
+        self.turn_end_ms = max(self.turn_end_ms, t_end)
         await self.send(
             {
                 "type": "turn",
-                "turn_id": self.turn_id,
-                "speaker": speaker,
+                "turn_id": u.turn_id,
+                "speaker": u.speaker,
                 "en": self.turn_en,
-                "new": new_turn,
+                "base": u.base,
+                "uid": uid,
+                "final": final,
             }
         )
-        if speaker == "them":
-            self.schedule_help(self.turn_id, uid)
+        st = self.timings.get(uid, {})
+        if u.speaker == "them":
+            if u.fired_text is None:
+                if final:
+                    st.setdefault("spec", "none")
+                self.fire(u, text)
+            elif material_change(u.fired_text, text):
+                if final:
+                    st["spec"] = "miss"
+                self.fire(u, text)
+            elif final:
+                st.setdefault("spec", "hit")
         elif self.help_task and not self.help_task.done():
             self.help_task.cancel()  # user is answering; stop generating
+        if final:
+            self.utt = None
+
+    def fire(self, u: Utterance, text: str) -> None:
+        u.fired_text = text
+        self.schedule_help(u.turn_id, u.uid)
 
     async def set_speaker(self, turn_id: int, speaker: str) -> None:
         if speaker not in ("me", "them"):
@@ -228,6 +296,9 @@ class LiveSession:
 
     async def run_help(self, turn_id: int, t0: float, uid: str = "") -> None:
         stamps = self.timings.get(uid)
+        if stamps is not None:  # a re-fire measures the call that actually answered
+            for k in ("c", "d", "tr_srv", "s1_srv"):
+                stamps.pop(k, None)
         if not settings.llm_configured:
             await self.send({"type": "error", "message": "GEMINI_API_KEY is not set in .env"})
             return
@@ -305,7 +376,7 @@ class LiveSession:
         st = self.timings.get(str(cmd.get("uid") or ""))
         if st is None:
             return
-        for k in ("a", "b", "e", "f", "spec"):
+        for k in ("a", "b", "e", "f"):
             if cmd.get(k) is not None:
                 st[k] = cmd[k]
         a = st.get("a") or st.get("b") or st["recv"]
@@ -318,9 +389,9 @@ class LiveSession:
         b_to_f = f"{st['f'] - st['b']:.0f}ms" if st.get("f") and st.get("b") else "-"
         text = st["text"] if len(st["text"]) <= 40 else st["text"][:37] + "..."
         log.info(
-            "TIMING %s %-42s | a last_word %s | b final %s | recv %s | c llm_req %s | "
-            "d 1st_token %s | e translation %s | f 1st_sugg %s | total a->f %s (b->f %s)%s",
-            str(cmd.get("uid"))[:8], f'"{text}"', rel("a"), rel("b"), rel("recv"), rel("c"),
-            rel("d"), rel("e"), rel("f"), total, b_to_f,
-            f" spec={st['spec']}" if st.get("spec") else "",
+            "TIMING %s %-42s | a last_word %s | draft %s | b final %s | c llm_req %s | "
+            "d 1st_token %s | e translation %s | f 1st_sugg %s | total a->f %s (b->f %s) "
+            "spec=%s",
+            str(cmd.get("uid"))[:8], f'"{text}"', rel("a"), rel("draft"), rel("b"), rel("c"),
+            rel("d"), rel("e"), rel("f"), total, b_to_f, st.get("spec", "-"),
         )  # fmt: skip
