@@ -54,6 +54,8 @@ class LiveSession:
         self.help_task: asyncio.Task | None = None
         self.shown: list[tuple[float, set[str]]] = []
         self.force_speaker: str | None = None
+        # latency instrumentation, keyed by client utterance id (see log_timing)
+        self.timings: dict[str, dict[str, Any]] = {}
 
     async def send(self, msg: dict[str, Any]) -> None:
         async with self.send_lock:
@@ -120,14 +122,22 @@ class LiveSession:
     async def dispatch(self, cmd: dict[str, Any]) -> None:
         kind = cmd.get("type")
         if kind == "utterance":
-            now = time.time() * 1000
+            now = llm.now_ms()
+            uid = str(cmd.get("uid") or "")
+            if uid:
+                self.timings[uid] = {"text": str(cmd["text"]), "recv": now}
+                while len(self.timings) > 50:
+                    self.timings.pop(next(iter(self.timings)))
             await self.on_utterance(
                 str(cmd["text"]),
                 float(cmd.get("t_start") or now),
                 float(cmd.get("t_end") or now),
+                uid,
             )
+        elif kind == "timing":
+            self.log_timing(cmd)
         elif kind == "ping":
-            await self.send({"type": "pong", "t": cmd.get("t")})
+            await self.send({"type": "pong", "t": cmd.get("t"), "st": llm.now_ms()})
         elif kind == "set_speaker":
             await self.set_speaker(int(cmd["turn_id"]), cmd.get("speaker", "them"))
         elif kind == "suggest":
@@ -157,7 +167,7 @@ class LiveSession:
                     return "me"
         return "them"
 
-    async def on_utterance(self, text: str, t_start: float, t_end: float) -> None:
+    async def on_utterance(self, text: str, t_start: float, t_end: float, uid: str = "") -> None:
         text = text.strip()
         if not text:
             return
@@ -184,7 +194,7 @@ class LiveSession:
             }
         )
         if speaker == "them":
-            self.schedule_help(self.turn_id)
+            self.schedule_help(self.turn_id, uid)
         elif self.help_task and not self.help_task.done():
             self.help_task.cancel()  # user is answering; stop generating
 
@@ -200,12 +210,13 @@ class LiveSession:
 
     # --- translation + suggestions (one Gemini call) -----------------------------
 
-    def schedule_help(self, turn_id: int) -> None:
+    def schedule_help(self, turn_id: int, uid: str = "") -> None:
         if self.help_task and not self.help_task.done():
             self.help_task.cancel()
-        self.help_task = asyncio.create_task(self.run_help(turn_id, time.monotonic()))
+        self.help_task = asyncio.create_task(self.run_help(turn_id, time.monotonic(), uid))
 
-    async def run_help(self, turn_id: int, t0: float) -> None:
+    async def run_help(self, turn_id: int, t0: float, uid: str = "") -> None:
+        stamps = self.timings.get(uid)
         if not settings.llm_configured:
             await self.send({"type": "error", "message": "GEMINI_API_KEY is not set in .env"})
             return
@@ -214,7 +225,9 @@ class LiveSession:
             return
         batch = uuid.uuid4().hex[:8]
         history = db.turns_before(self.sid, turn_id)
-        await self.send({"type": "suggestions_start", "batch": batch, "turn_id": turn_id})
+        await self.send(
+            {"type": "suggestions_start", "batch": batch, "turn_id": turn_id, "uid": uid}
+        )
 
         async def on_wait(seconds: float) -> None:
             await self.send({"type": "rate_limited", "retry_in": seconds, "gave_up": False})
@@ -223,7 +236,7 @@ class LiveSession:
         count = 0
         try:
             async for item in llm.stream_reply_help(
-                self.profile, history, turn["text_en"], on_wait
+                self.profile, history, turn["text_en"], on_wait, stamps
             ):
                 if first_ms is None:
                     first_ms = int((time.monotonic() - t0) * 1000)
@@ -231,6 +244,8 @@ class LiveSession:
                 if kind in ("translation", "translation_partial"):
                     if kind == "translation":
                         db.update_turn(turn_id, None, item["vi"])
+                        if stamps is not None:
+                            stamps.setdefault("tr_srv", llm.now_ms())
                     await self.send(
                         {
                             "type": "translation",
@@ -254,6 +269,8 @@ class LiveSession:
                         item["tone"], first_ms,
                     )  # fmt: skip
                     self.shown.append((time.time(), set(_words(item["en"]))))
+                    if stamps is not None:
+                        stamps.setdefault("s1_srv", llm.now_ms())
                     count += 1
                     await self.send(
                         {
@@ -283,3 +300,33 @@ class LiveSession:
                 "total_ms": int((time.monotonic() - t0) * 1000),
             }
         )
+
+    # --- latency instrumentation ----------------------------------------------------
+
+    def log_timing(self, cmd: dict[str, Any]) -> None:
+        """Client reports its stamps (already converted to server clock):
+        a = last interim change (~last spoken word), b = STT final fired,
+        e = translation rendered, f = first suggestion rendered.
+        Server stamps: recv, c = LLM request sent, d = first token."""
+        st = self.timings.get(str(cmd.get("uid") or ""))
+        if st is None:
+            return
+        for k in ("a", "b", "e", "f", "spec"):
+            if cmd.get(k) is not None:
+                st[k] = cmd[k]
+        a = st.get("a") or st.get("b") or st["recv"]
+
+        def rel(k: str) -> str:
+            v = st.get(k)
+            return f"{v - a:+6.0f}" if isinstance(v, int | float) else "     -"
+
+        total = f"{st['f'] - a:.0f}ms" if st.get("f") else "-"
+        b_to_f = f"{st['f'] - st['b']:.0f}ms" if st.get("f") and st.get("b") else "-"
+        text = st["text"] if len(st["text"]) <= 40 else st["text"][:37] + "..."
+        log.info(
+            "TIMING %s %-42s | a last_word %s | b final %s | recv %s | c llm_req %s | "
+            "d 1st_token %s | e translation %s | f 1st_sugg %s | total a->f %s (b->f %s)%s",
+            str(cmd.get("uid"))[:8], f'"{text}"', rel("a"), rel("b"), rel("recv"), rel("c"),
+            rel("d"), rel("e"), rel("f"), total, b_to_f,
+            f" spec={st['spec']}" if st.get("spec") else "",
+        )  # fmt: skip

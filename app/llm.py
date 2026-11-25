@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -19,6 +20,11 @@ from .config import settings
 from .profile import profile_as_text
 
 log = logging.getLogger(__name__)
+
+
+def now_ms() -> float:
+    return time.time() * 1000
+
 
 _client: genai.Client | None = None
 _thinking_supported = True  # flipped off if the model rejects thinking_config
@@ -148,6 +154,7 @@ async def stream_reply_help(
     history: list[dict[str, Any]],
     utterance: str,
     on_wait: Callable[[float], Awaitable[None]] | None = None,
+    stamps: dict[str, float] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yields, as they stream in:
     {'type': 'translation_partial', 'vi'} / {'type': 'translation', 'vi'}
@@ -159,6 +166,8 @@ async def stream_reply_help(
 
     async def open_stream() -> tuple[AsyncIterator[Any], Any]:
         # Errors (e.g. 429) can surface on the first chunk, so pull it inside the retry.
+        if stamps is not None:
+            stamps["c"] = now_ms()  # (c) LLM request sent (last attempt wins)
         it = await client().aio.models.generate_content_stream(
             model=settings.gemini_model,
             contents=prompt,
@@ -196,6 +205,8 @@ async def stream_reply_help(
         delta = chunk.text or ""
         if not delta:
             continue
+        if stamps is not None and "d" not in stamps:
+            stamps["d"] = now_ms()  # (d) first token received
         buf += delta
         while "\n" in buf:
             line, buf = buf.split("\n", 1)

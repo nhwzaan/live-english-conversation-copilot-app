@@ -3,7 +3,10 @@
 //   const stt = createSTT("webspeech", {
 //     lang: "en-US",
 //     onPartial(text)                  // interim text of the utterance in progress
-//     onFinal(text, { tStart, tEnd })  // utterance finished; epoch ms timestamps
+//     onFinal(text, { tStart, tEnd, tLastWord, tFinal })
+//                                      // utterance finished; epoch ms timestamps.
+//                                      // tLastWord = last time the interim text changed
+//                                      // (best available proxy for the last spoken word)
 //     onState(state, detail)           // "listening" | "speech" | "silence" | "restarting"
 //                                      // | "error" | "fatal" | "stopped" | "mode"
 //   });
@@ -27,6 +30,7 @@ class WebSpeechSTT {
     this.rec = null;
     this.interim = "";
     this.utterStart = null;
+    this.lastChange = null;
     this.startedAt = 0;
     this.quickFails = 0;
     this.restartTimer = null;
@@ -85,17 +89,22 @@ class WebSpeechSTT {
         const r = e.results[i];
         const text = r[0].transcript;
         if (r.isFinal) {
-          const tEnd = Date.now();
-          const tStart = this.utterStart ?? tEnd - 1000;
+          const tFinal = Date.now();
+          const tLastWord = this.lastChange ?? tFinal;
+          const tStart = this.utterStart ?? tLastWord - 1000;
           this.utterStart = null;
+          this.lastChange = null;
           this.interim = "";
-          if (text.trim()) this.o.onFinal(text.trim(), { tStart, tEnd });
+          if (text.trim()) {
+            this.o.onFinal(text.trim(), { tStart, tEnd: tLastWord, tLastWord, tFinal });
+          }
         } else {
           interim += text;
         }
       }
       if (interim) {
         this.utterStart ??= Date.now();
+        if (interim !== this.interim) this.lastChange = Date.now();
         this.interim = interim;
         this.o.onPartial(interim);
       }
@@ -154,11 +163,15 @@ class WebSpeechSTT {
   // If recognition ends mid-utterance, keep what we had instead of losing it.
   _flushInterim() {
     if (this.interim.trim()) {
-      const tEnd = Date.now();
-      this.o.onFinal(this.interim.trim(), { tStart: this.utterStart ?? tEnd - 1000, tEnd });
+      const tFinal = Date.now();
+      const tLastWord = this.lastChange ?? tFinal;
+      this.o.onFinal(this.interim.trim(), {
+        tStart: this.utterStart ?? tLastWord - 1000, tEnd: tLastWord, tLastWord, tFinal,
+      });
     }
     this.interim = "";
     this.utterStart = null;
+    this.lastChange = null;
   }
 }
 

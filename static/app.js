@@ -27,7 +27,14 @@ const S = {
   batch: null,
   rateLimitedUntil: 0,
   forceMe: false,
+  // latency instrumentation
+  clockOffset: 0, // server clock - client clock (ms), from the lowest-RTT ping
+  bestRtt: Infinity,
+  uidSeq: 0,
+  timings: new Map(), // uid -> {a, b, e, f}
+  batchUid: "",
 };
+const newUid = () => `${Date.now().toString(36)}-${++S.uidSeq}`;
 
 // ---------------------------------------------------------------- status pill
 function setStatus(state, text) {
@@ -40,7 +47,10 @@ function refreshStatus() {
   if (S.sttState === "error") return setStatus("err", "Mic/STT error");
   if (Date.now() < S.rateLimitedUntil) return setStatus("warn", "Rate limited, wait a moment");
   if (S.sttState === "restarting") return setStatus("warn", "Mic restarting…");
-  setStatus("ok", S.rtt != null ? `Live · ${S.rtt} ms` : "Live");
+  const parts = ["Live"];
+  if (S.rtt != null) parts.push(`${S.rtt} ms`);
+  if (S.lastTotal != null) parts.push(`⏱ ${(S.lastTotal / 1000).toFixed(2)}s`);
+  setStatus("ok", parts.join(" · "));
 }
 
 // ---------------------------------------------------------------- websocket
@@ -105,14 +115,22 @@ function handle(m) {
       startPing();
       if (!m.llm_configured) showNotice("GEMINI_API_KEY is not set: no translation or suggestions.");
       break;
-    case "pong":
-      S.rtt = Math.round(performance.now() - m.t);
+    case "pong": {
+      const rtt = performance.now() - m.t;
+      S.rtt = Math.round(rtt);
+      if (m.st && rtt <= S.bestRtt) {
+        // NTP-style: server time at the midpoint of the round trip.
+        S.bestRtt = rtt;
+        S.clockOffset = m.st - (Date.now() - rtt / 2);
+      }
       break;
+    }
     case "turn":
       renderTurn(m);
       break;
     case "translation":
       renderTranslation(m.turn_id, m.vi, m.partial);
+      if (!m.partial) stamp(S.batchUid, "e");
       break;
     case "speaker_set":
       setTurnSpeaker(m.turn_id, m.speaker);
@@ -124,10 +142,17 @@ function handle(m) {
       if (m.batch === S.batch) renderCard(m.index, { en: m.en, streaming: true });
       break;
     case "suggestion":
-      if (m.batch === S.batch) renderCard(m.index, m);
+      if (m.batch === S.batch) {
+        renderCard(m.index, m);
+        if (stamp(m.uid || S.batchUid, "f")) reportTiming(m.uid || S.batchUid);
+      }
       break;
     case "suggestions_done":
-      if (m.batch === S.batch) finishBatch(m);
+      if (m.batch === S.batch) {
+        finishBatch(m);
+        const t = S.timings.get(S.batchUid);
+        if (t && t.f == null && !m.cancelled) reportTiming(S.batchUid); // log even with no suggestion
+      }
       break;
     case "rate_limited":
       onRateLimited(m);
@@ -137,6 +162,33 @@ function handle(m) {
       break;
   }
   refreshStatus();
+}
+
+// ---------------------------------------------------------------- latency instrumentation
+// Stamps are client-clock epoch ms; converted to server clock when reported so the server
+// can print one timeline per utterance next to its own (c) request / (d) first-token stamps.
+function stamp(uid, key) {
+  const t = uid && S.timings.get(uid);
+  if (!t || t[key] != null) return false;
+  t[key] = Date.now();
+  return true;
+}
+
+function reportTiming(uid) {
+  const t = S.timings.get(uid);
+  if (!t) return;
+  const toServer = (v) => (v == null ? null : v + S.clockOffset);
+  send({
+    type: "timing", uid,
+    a: toServer(t.a), b: toServer(t.b), e: toServer(t.e), f: toServer(t.f),
+    spec: t.spec || null,
+  });
+  if (t.f != null) {
+    S.lastTotal = t.f - (t.a ?? t.b);
+    $("#latency").textContent =
+      `last word → suggestion ${(S.lastTotal / 1000).toFixed(2)}s` +
+      (t.b != null ? ` (final → suggestion ${((t.f - t.b) / 1000).toFixed(2)}s)` : "");
+  }
 }
 
 function onRateLimited(m) {
@@ -231,6 +283,7 @@ const sugg = () => $("#suggestions");
 
 function startBatch(m) {
   S.batch = m.batch;
+  S.batchUid = m.uid || "";
   const en = turnNode(m.turn_id)?.querySelector(".en");
   $("#sugg-for").classList.remove("error");
   $("#sugg-for").textContent = en ? `Re: “${en.textContent}”` : "";
@@ -298,9 +351,12 @@ function makeSTT() {
   return createSTT("webspeech", {
     lang: "en-US",
     onPartial: (text) => renderPartial(text),
-    onFinal: (text, { tStart, tEnd }) => {
+    onFinal: (text, { tStart, tEnd, tLastWord, tFinal }) => {
       clearPartial();
-      sendUtterance({ type: "utterance", text, t_start: tStart, t_end: tEnd });
+      const uid = newUid();
+      S.timings.set(uid, { a: tLastWord, b: tFinal });
+      if (S.timings.size > 50) S.timings.delete(S.timings.keys().next().value);
+      sendUtterance({ type: "utterance", uid, text, t_start: tStart, t_end: tEnd });
     },
     onState: (state, detail) => {
       if (state === "mode") {
@@ -348,6 +404,9 @@ async function start() {
   S.outbox = [];
   S.reconnectAttempt = 0;
   S.rateLimitedUntil = 0;
+  S.lastTotal = null;
+  S.bestRtt = Infinity;
+  S.timings.clear();
   transcript().replaceChildren();
   sugg().replaceChildren(el("p", "empty", "Listening… suggestions appear after the other person speaks."));
   $("#sugg-for").textContent = "";
