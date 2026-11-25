@@ -25,7 +25,7 @@ from .profile import profile_as_text
 log = logging.getLogger(__name__)
 
 MAX_SUGGESTIONS = 2
-LIVE_MAX_OUTPUT_TOKENS = 220  # T line + 2 short suggestions with Vietnamese, plus slack
+LIVE_MAX_OUTPUT_TOKENS = 480  # K + T + S1 + a full L answer (or S2), with Vietnamese
 HISTORY_TURNS = 8
 
 
@@ -145,19 +145,56 @@ an utterance. Respond FAST.
 About the user:
 {profile}
 
-1. Translate what they just said into natural Vietnamese (meaning, not word-for-word).
-2. Suggest exactly 2 replies the user can SAY OUT LOUD right now:
-- Natural, spoken, conversational English a fluent colleague would say. Short: one \
-sentence, rarely two. No textbook phrasing, no stiff formality, no emoji.
-- The two must differ meaningfully (e.g. answer/agree vs. follow-up question or polite \
-push-back). Avoid the user's overused phrases. Prefer grammar the user can say easily.
-- If they asked a question, the first reply answers it directly (use a placeholder like \
-"[day]" only if you truly cannot know the fact).
+STEP 1 - judge what they just said:
+- quick: status check, yes/no question, logistics, instruction, thanks/greeting, anything \
+with a short obvious answer.
+- open: an open-ended or opinion question, or an invitation to share something personal \
+("where have you traveled?", "what do you think about X?", "how's life in Vietnam?", \
+"what did you get up to this weekend?").
 
-Output EXACTLY these 3 lines and nothing else (no markdown, no blank lines, no quotes):
-T: <Vietnamese translation>
-S1: <English reply> | <short Vietnamese meaning> | <casual|neutral|formal>
-S2: <English reply> | <short Vietnamese meaning> | <casual|neutral|formal>"""
+STEP 2 - output exactly 4 lines, nothing else (no markdown, no blank lines, no quotes).
+If K is quick:
+K: quick
+T: <Vietnamese translation of what they said>
+S1: <short English reply> | <short Vietnamese meaning> | <casual|neutral|formal>
+S2: <a different short reply> | <short Vietnamese meaning> | <casual|neutral|formal>
+If K is open:
+K: open
+T: <Vietnamese translation of what they said>
+S1: <short English reply> | <short Vietnamese meaning> | <casual|neutral|formal>
+L: <direct answer> // <concrete detail or short story> // <opinion or feeling> // \
+<optional question back> | <one-line Vietnamese gist> | <casual|neutral|formal>
+S1 is REQUIRED in both cases and always comes before S2/L: it is what the user can say \
+immediately while the full answer is still loading.
+
+Rules for S1/S2:
+- Natural, spoken, conversational English a fluent colleague would say. One sentence, \
+rarely two. No textbook phrasing, no stiff formality, no emoji.
+- S1 and S2 must differ meaningfully (e.g. answer/agree vs. follow-up question or polite \
+push-back). Avoid the user's overused phrases. Prefer grammar the user can say easily.
+- If they asked a question, S1 answers it directly (use a placeholder like "[day]" only if \
+you truly cannot know the fact).
+
+Rules for L (the full answer to an open question):
+- Answer the way native speakers do in conversation: direct answer first, then a concrete \
+detail or short story, then an opinion or feeling, optionally ending by bouncing a question \
+back. 3-6 short spoken sentences in total, "//" between the parts. Not an essay, no lists.
+- FACTS ABOUT THE USER'S LIFE (places, trips, food, hobbies, family, pets, habits, likes, \
+feelings, opinions) may come ONLY from the profile above. Never invent them, not even \
+plausible-sounding ones: no "I love X", "I usually", "the food was amazing", "I spent time \
+in" unless the profile says so.
+- For opinion questions, build on the matching "take" in the profile. With no matching \
+take, do not pick a side for the user: keep it neutral (e.g. "I've been thinking about \
+that a lot") and put "[fill in your own detail]" where their view goes.
+- Whenever the profile lacks a needed fact, put "[fill in your own detail]" where that fact \
+goes and keep the surrounding words generic.
+- HARD CHECK before writing L: the detail/story part and the opinion/feeling part must EACH \
+either restate something that is literally in the profile, or contain \
+"[fill in your own detail]". If neither, rewrite that part.
+- Example with no relevant profile facts: "Hmm, a few places actually. // The one I \
+remember most is [fill in your own detail], mainly because of [fill in your own detail]. // \
+For me it was [fill in your own detail]. // What about you, been anywhere good lately?"
+- The same rule applies to S1: never state an invented personal fact there either."""
 
 
 class LiveContext:
@@ -187,8 +224,9 @@ def _transcript_text(turns: list[dict[str, Any]]) -> str:
     return "\n".join(f"{who.get(t['speaker'], t['speaker'])}: {t['text_en']}" for t in turns)
 
 
+_K_LINE = re.compile(r"^\W*K\W*:\s*(\w+)", re.I)
 _T_LINE = re.compile(r"^\W*T\W*:\s*(.+)$", re.I)
-_S_LINE = re.compile(r"^\W*S\s*\d\W*:\s*(.+)$", re.I)
+_S_LINE = re.compile(r"^\W*(S\s*\d|L)\W*:\s*(.+)$", re.I)
 _TONES = ("casual", "neutral", "formal")
 
 
@@ -196,17 +234,22 @@ def parse_line(line: str) -> dict[str, Any] | None:
     line = line.strip().replace("**", "")
     if not line:
         return None
+    if m := _K_LINE.match(line):
+        return {"type": "kind", "kind": "open" if m.group(1).lower() == "open" else "quick"}
     if m := _T_LINE.match(line):
         return {"type": "translation", "vi": m.group(1).strip()}
     if m := _S_LINE.match(line):
-        parts = [p.strip() for p in m.group(1).split("|")]
+        long = m.group(1).upper() == "L"
+        parts = [p.strip() for p in m.group(2).split("|")]
         en = parts[0].strip('"')
+        if long:  # full answer: one sentence group per line, so it's skimmable while speaking
+            en = "\n".join(p.strip() for p in en.split("//") if p.strip())
         if not en:
             return None
         vi = parts[1] if len(parts) > 1 else ""
         tone = parts[2].lower().strip(" .") if len(parts) > 2 else "neutral"
         tone = tone if tone in _TONES else "neutral"
-        return {"type": "suggestion", "en": en, "vi": vi, "tone": tone}
+        return {"type": "suggestion", "en": en, "vi": vi, "tone": tone, "long": long}
     return None
 
 
@@ -217,8 +260,9 @@ async def stream_reply_help(
     on_wait: Callable[[float], Awaitable[None]] | None = None,
     stamps: dict[str, float] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Yields {'type': 'translation', 'vi'} then {'type': 'suggestion', 'index', 'en', 'vi',
-    'tone'} x2, each as soon as its line is complete."""
+    """Yields, each as soon as its line is complete: {'type': 'kind', 'kind'} (quick|open),
+    {'type': 'translation', 'vi'}, then 2 x {'type': 'suggestion', 'index', 'en', 'vi', 'tone',
+    'long'} (S1 short first; then S2 short, or the full answer L for open questions)."""
     prompt = (
         f"Conversation so far (most recent last):\n"
         f"{_transcript_text(history[-HISTORY_TURNS:]) or '(start)'}\n\n"

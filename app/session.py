@@ -180,7 +180,8 @@ class LiveSession:
                 final,
             )
         elif kind == "timing":
-            self.log_timing(cmd)
+            if line := self.log_timing(cmd):
+                await self.send({"type": "timing_line", "uid": cmd.get("uid"), "line": line})
         elif kind == "ping":
             await self.send({"type": "pong", "t": cmd.get("t"), "st": llm.now_ms()})
         elif kind == "set_speaker":
@@ -297,7 +298,7 @@ class LiveSession:
     async def run_help(self, turn_id: int, t0: float, uid: str = "") -> None:
         stamps = self.timings.get(uid)
         if stamps is not None:  # a re-fire measures the call that actually answered
-            for k in ("c", "d", "tr_srv", "s1_srv"):
+            for k in ("c", "d", "h", "tr_srv", "s1_srv", "s2_srv", "kind", "prov", "hedge"):
                 stamps.pop(k, None)
         if not settings.llm_configured:
             await self.send({"type": "error", "message": "GEMINI_API_KEY is not set in .env"})
@@ -323,7 +324,11 @@ class LiveSession:
                 if first_ms is None:
                     first_ms = int((time.monotonic() - t0) * 1000)
                 # Send first, persist second: the UI must not wait on the SQLite commit.
-                if item["type"] == "translation":
+                if item["type"] == "kind":
+                    await self.send({"type": "kind", "batch": batch, "kind": item["kind"]})
+                    if stamps is not None:
+                        stamps["kind"] = item["kind"]
+                elif item["type"] == "translation":
                     await self.send({"type": "translation", "turn_id": turn_id, "vi": item["vi"]})
                     if stamps is not None:
                         stamps.setdefault("tr_srv", llm.now_ms())
@@ -338,10 +343,14 @@ class LiveSession:
                             "en": item["en"],
                             "vi": item["vi"],
                             "tone": item["tone"],
+                            "long": item.get("long", False),
+                            "provider": item.get("provider", "gemini"),
                         }
                     )
                     if stamps is not None:
                         stamps.setdefault("s1_srv", llm.now_ms())
+                        if item["index"] == 1:
+                            stamps["s2_srv"] = llm.now_ms()
                     self.shown.append((time.time(), set(_words(item["en"]))))
                     count += 1
                     db.add_suggestion(
@@ -354,8 +363,8 @@ class LiveSession:
         except llm.RateLimited as e:
             await self.send({"type": "rate_limited", "retry_in": e.retry_in, "gave_up": True})
         except Exception as e:  # noqa: BLE001 - surface any provider error to the UI
-            log.warning("Gemini error: %s", e)
-            await self.send({"type": "error", "message": f"Gemini error: {e}"})
+            log.warning("LLM error: %s", e)
+            await self.send({"type": "error", "message": f"LLM error: {e}"})
         await self.send(
             {
                 "type": "suggestions_done",
@@ -368,14 +377,14 @@ class LiveSession:
 
     # --- latency instrumentation ----------------------------------------------------
 
-    def log_timing(self, cmd: dict[str, Any]) -> None:
+    def log_timing(self, cmd: dict[str, Any]) -> str | None:
         """Client reports its stamps (already converted to server clock):
         a = last interim change (~last spoken word), b = STT final fired,
         e = translation rendered, f = first suggestion rendered.
         Server stamps: recv, c = LLM request sent, d = first token."""
         st = self.timings.get(str(cmd.get("uid") or ""))
         if st is None:
-            return
+            return None
         for k in ("a", "b", "e", "f"):
             if cmd.get(k) is not None:
                 st[k] = cmd[k]
@@ -388,10 +397,15 @@ class LiveSession:
         total = f"{st['f'] - a:.0f}ms" if st.get("f") else "-"
         b_to_f = f"{st['f'] - st['b']:.0f}ms" if st.get("f") and st.get("b") else "-"
         text = st["text"] if len(st["text"]) <= 40 else st["text"][:37] + "..."
-        log.info(
-            "TIMING %s %-42s | a last_word %s | draft %s | b final %s | c llm_req %s | "
-            "d 1st_token %s | e translation %s | f 1st_sugg %s | total a->f %s (b->f %s) "
-            "spec=%s",
-            str(cmd.get("uid"))[:8], f'"{text}"', rel("a"), rel("draft"), rel("b"), rel("c"),
-            rel("d"), rel("e"), rel("f"), total, b_to_f, st.get("spec", "-"),
-        )  # fmt: skip
+        hedge = st.get("hedge")
+        line = (
+            f"TIMING {str(cmd.get('uid'))[:8]} {chr(34) + text + chr(34):<42} | "
+            f"a last_word {rel('a')} | draft {rel('draft')} | b final {rel('b')} | "
+            f"c llm_req {rel('c')} | d 1st_token {rel('d')} | e translation {rel('e')} | "
+            f"f 1st_sugg {rel('f')} | 2nd_sugg(srv) {rel('s2_srv')} | "
+            f"total a->f {total} (b->f {b_to_f}) spec={st.get('spec', '-')} "
+            f"kind={st.get('kind', '-')} prov={st.get('prov', '-')} "
+            f"hedge={'yes(' + hedge + ' ' + rel('h').strip() + ')' if hedge else 'no'}"
+        )
+        log.info(line)
+        return line

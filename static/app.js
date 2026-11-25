@@ -145,8 +145,15 @@ function handle(m) {
     case "suggestions_start":
       startBatch(m);
       break;
-    case "suggestion_partial":
-      if (m.batch === S.batch) renderCard(m.index, { en: m.en, streaming: true });
+    case "kind":
+      // Open question: the second card will be a full answer, so make its placeholder tall.
+      if (m.batch === S.batch && m.kind === "open") {
+        const sk = sugg().querySelector('.skeleton[data-index="1"]');
+        if (sk) {
+          sk.classList.add("long");
+          sk.querySelector(".label").textContent = "full answer coming…";
+        }
+      }
       break;
     case "suggestion":
       if (m.batch === S.batch) {
@@ -329,9 +336,26 @@ function startBatch(m) {
   for (let i = 0; i < 2; i++) {
     const sk = el("div", "card skeleton");
     sk.dataset.index = i;
-    sk.append(el("div", "bar"), el("div", "bar"));
+    sk.append(el("span", "label muted small"), el("div", "bar"), el("div", "bar"));
     sk.lastChild.style.width = "60%";
     sugg().append(sk);
+  }
+}
+
+const FILL_IN = /(\[fill in[^\]]*\])/i;
+
+// Full answers arrive as "part\npart\npart": one line per part (answer / detail / opinion /
+// question back) so it can be skimmed while speaking. "[fill in your own detail]" is marked.
+function renderEnglish(node, text, long) {
+  node.replaceChildren();
+  const parts = long ? text.split("\n") : [text];
+  for (const part of parts) {
+    const line = el("span", long ? "part" : null);
+    for (const piece of part.split(FILL_IN)) {
+      if (!piece) continue;
+      line.append(FILL_IN.test(piece) ? el("mark", "fill", piece) : document.createTextNode(piece));
+    }
+    node.append(line);
   }
 }
 
@@ -341,7 +365,9 @@ function renderCard(index, s) {
     const fresh = el("button", "card");
     fresh.type = "button";
     fresh.dataset.index = index;
-    fresh.append(el("span", "tone"), el("span", "en"), el("span", "vi"));
+    const head = el("span", "card-head");
+    head.append(el("span", "tone"), el("span", "prov"));
+    fresh.append(head, el("span", "en"), el("span", "vi"));
     fresh.onclick = () => {
       const was = fresh.classList.contains("picked");
       sugg().querySelectorAll(".picked").forEach((c) => c.classList.remove("picked"));
@@ -352,11 +378,15 @@ function renderCard(index, s) {
     card = fresh;
   }
   card.classList.toggle("streaming", !!s.streaming);
-  card.querySelector(".en").textContent = s.en || "";
+  card.classList.toggle("long", !!s.long);
+  renderEnglish(card.querySelector(".en"), s.en || "", !!s.long);
   if (s.vi != null) card.querySelector(".vi").textContent = s.vi;
   const tone = card.querySelector(".tone");
-  tone.textContent = s.tone || "";
+  tone.textContent = s.long ? `${s.tone || ""} · full answer` : s.tone || "";
   tone.className = `tone ${s.tone || ""}`;
+  const prov = card.querySelector(".prov");
+  prov.textContent = s.provider || "";
+  prov.dataset.provider = s.provider || "";
 }
 
 function finishBatch(m) {

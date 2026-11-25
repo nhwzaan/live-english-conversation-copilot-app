@@ -159,6 +159,26 @@ h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; margi
 .turn .vi.pending { opacity: 0.6; }
 .turn.live .en { font-style: italic; opacity: 0.85; }
 
+/* full-answer card: one line per part so it can be skimmed mid-sentence */
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.prov {
+  font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+  border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; line-height: 1.6;
+}
+.prov:empty { display: none; }
+.prov[data-provider="groq"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
+.card.long .en { display: grid; gap: 6px; font-size: 1.1rem; font-weight: 500; }
+.card.long .en .part { display: block; padding-left: 10px; border-left: 3px solid var(--border); }
+.card.long .en .part:first-child { font-weight: 700; border-left-color: var(--accent); }
+.card.picked.long .en { font-size: 1.25rem; }
+mark.fill {
+  background: color-mix(in srgb, var(--warn) 30%, transparent); color: inherit;
+  border-radius: 4px; padding: 0 3px; font-style: italic;
+}
+.card.skeleton.long { min-height: 150px; }
+.card.skeleton .label:empty { display: none; }
+.hist-sugg { white-space: pre-line; }
+
 @media (min-width: 900px) {
   .live {
     grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
