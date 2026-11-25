@@ -1,1 +1,114 @@
-# live-english-conversation-copilot-app
+# Live English Conversation Copilot
+
+Listens to a live English conversation (in person, or a Teams call played through your laptop
+speakers), shows a running transcript with Vietnamese translation, and suggests 2-3 natural
+replies you can say right away. After the session you can review new vocabulary and compare
+what you said with what was suggested.
+
+```
+Browser (Chrome/Edge)                      FastAPI backend                    Gemini
+ Web Speech API (en-US) ── final text ──▶  /ws  ── one streamed call ──▶  translation +
+ partials shown in place                   turns, SQLite history          2-3 suggestions
+ transcript + cards  ◀── streamed JSON ──                              ◀── (JSON Lines)
+```
+
+- Speech-to-text runs **in the browser** (Web Speech API). The server only ever receives text.
+  See [Privacy](#privacy) for what that means in practice.
+- Your Gemini key stays on the server; the browser never sees it.
+- Speaker turns are separated by silence gaps (1.5 s default). There is no diarization: a line is
+  marked **Me** when it closely matches a suggestion you were just shown, or while
+  **I'm speaking** is toggled on. Tap the **Them/Me** chip on any line to fix it; switching a
+  line to *Them* asks for suggestions for it.
+
+## Setup
+
+Requires Python 3.12 and Chrome or Edge (desktop or Android).
+
+```powershell
+pip install -r requirements.txt
+copy example.env .env
+copy profile.example.json profile.json
+```
+
+1. **Get a free Gemini API key:** go to <https://aistudio.google.com/apikey>, sign in with a
+   Google account, click **Create API key**, and paste it into `.env` as `GEMINI_API_KEY`.
+   The free tier is rate-limited. When you hit the limit the app shows "rate limited, wait a
+   moment" and tries again on the next utterance.
+2. **Pick a model:** `GEMINI_MODEL` defaults to `gemini-3.8-flash`. Any current Flash model id
+   from <https://ai.google.dev/gemini-api/docs/models> works. Check
+   <https://ai.google.dev/gemini-api/docs/rate-limits> for your free-tier quota.
+3. **Edit `profile.json`** (gitignored) with your role, topics, English level, overused phrases
+   and grammar weak points. It is re-read at the start of every session.
+
+The env template is named `example.env` rather than `.env.example`. The org's Claude Code
+policy blocks tools from touching `.env.*` files. Rename it if you prefer.
+
+## Run
+
+```powershell
+python run.py
+```
+
+Open <http://localhost:8000> in Chrome or Edge and press **Start**.
+
+### From your phone (same Wi-Fi)
+
+Browsers only allow the microphone on HTTPS or `localhost`, so serve over HTTPS with a
+self-signed certificate (generated automatically into `certs/`):
+
+```powershell
+python run.py --https
+```
+
+It prints a URL like `https://192.168.1.23:8443`. Open it in Chrome on your phone, tap
+**Advanced → Proceed** on the certificate warning once, then press Start. If the phone can't
+connect, allow Python through Windows Firewall for private networks, or run this in an admin
+PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "EN Copilot 8443" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow -Profile Private
+```
+
+Notes:
+- iPhone/Safari isn't supported: Safari's Web Speech support is unreliable for continuous
+  listening. Use Chrome on Android, or the laptop.
+- On Android, Chrome ends recognition after every phrase (you may hear a beep). The app
+  restarts it automatically.
+- There is no login. Run it only on a trusted network and stop it when you're done.
+
+## Using it
+
+- **Start / Stop**: starts the mic and a new session. Stopping links to the session review.
+- **Status pill**: `Live · 40 ms` (WebSocket round trip), `Reconnecting…`,
+  `Mic restarting…`, `Rate limited`.
+- **Suggestion cards**: tap one to enlarge it while you read it out.
+- **History → session → Generate summary**: overview, new vocabulary, *what you said vs.
+  suggested* with a more natural version, and tips.
+
+Data lives in `data/sessions.db` (gitignored). Delete the file to clear history.
+
+## Privacy
+
+- **Speech recognition:** the app itself never uploads audio, but Chrome's Web Speech API
+  normally sends mic audio to Google's speech service (Edge sends it to Microsoft). If on-device
+  recognition is available in your Chrome (language pack installed), the app uses it and the
+  footer shows "STT on-device". Otherwise it shows "STT via browser speech service".
+- **Gemini:** each utterance from the other person, plus recent transcript context and your
+  profile, is sent to the Gemini API. On the **free tier, Google may use this content to
+  improve its products.** Don't use the app on calls that contain customer or other
+  confidential data unless your organization has approved that.
+
+## Project layout
+
+```
+app/main.py      FastAPI app: static SPA, /api/sessions*, /ws
+app/session.py   per-connection logic: turns, speaker heuristic, Gemini streaming to UI
+app/llm.py       Gemini calls (JSON Lines streaming, 429 retry/backoff, summary)
+app/db.py        SQLite: sessions, turns, shown suggestions, cached summaries
+app/profile.py   loads profile.json into the system prompt
+static/stt.js    STT interface + Web Speech provider (add Azure/Whisper providers here)
+static/app.js    live view + router; static/history.js review view
+run.py           runner (localhost, or --https on the LAN with a self-signed cert)
+```
+
+Lint/format: `ruff check . && ruff format .`
