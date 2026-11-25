@@ -123,6 +123,28 @@ TIMING <uid> "<text>" | a last_word +0 | draft +310 | b final +1017 | c llm_req 
 - Benchmark without a microphone (the STT timings are simulated, Gemini calls are real):
   `python scripts/bench_latency.py --spec --url ws://localhost:8000/ws`
 
+### Optional: Groq as a hedged fallback
+
+Free-tier Gemini sometimes takes 5-7 s to send its first token. To keep suggestions moving,
+add a free Groq key:
+
+1. Sign up at <https://console.groq.com> (no credit card needed), open **API Keys** and
+   create a key.
+2. Put it in `.env` as `GROQ_API_KEY=...`. `GROQ_MODEL` defaults to `openai/gpt-oss-20b`,
+   Groq's fast small model and its recommended replacement for the retired
+   `llama-3.1-8b-instant`.
+
+**`HEDGE_MS`** (default 1200) sets how long Gemini gets to produce its first output line,
+measured from when the request was sent (speculative requests included). After that, the
+same prompt also goes to Groq. If Gemini returns 429 or 503, it goes to Groq right away.
+Whichever provider produces a valid line first wins and the other is cancelled. Each
+suggestion card shows a small `gemini`/`groq` tag, and the TIMING line ends with
+`prov=... hedge=yes(timer|error +ms)|no`. With no `GROQ_API_KEY` set, the app uses Gemini
+only, exactly as before. Lower `HEDGE_MS` gives faster fallback but uses more Groq requests.
+
+To measure how often the hedge fires and who wins, with real calls:
+`python scripts/bench_latency.py --spec --hedge-report --rounds 2`
+
 ## Privacy
 
 - **Speech recognition:** the app itself never uploads audio, but Chrome's Web Speech API
@@ -130,7 +152,7 @@ TIMING <uid> "<text>" | a last_word +0 | draft +310 | b final +1017 | c llm_req 
   recognition is available in your Chrome (language pack installed), the app uses it and the
   footer shows "STT on-device". Otherwise it shows "STT via browser speech service".
 - **Gemini:** each utterance from the other person, plus recent transcript context and your
-  profile, is sent to the Gemini API. On the **free tier, Google may use this content to
+  profile, is sent to the Gemini API (and, if `GROQ_API_KEY` is set, possibly to Groq). On the **free tier, Google may use this content to
   improve its products.** Don't use the app on calls that contain customer or other
   confidential data unless your organization has approved that.
 

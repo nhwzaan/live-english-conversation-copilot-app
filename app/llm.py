@@ -1,13 +1,18 @@
-"""Gemini: one streamed call per utterance (translation + reply suggestions), and summaries.
+"""LLM layer: one streamed call per utterance (translation + reply suggestions), and summaries.
 
 The live call answers in a plain line format so each line can be rendered the moment it
-completes, with the translation first:
+completes:
+    K: quick|open
     T: <Vietnamese translation of what they said>
     S1: <reply> | <Vietnamese meaning> | <casual|neutral|formal>
-    S2: <reply> | <Vietnamese meaning> | <tone>
+    S2: <reply> | ...   or, for open questions,   L: <part> // <part> // ... | <gist> | <tone>
+
+Gemini is the primary provider. If GROQ_API_KEY is set, the same prompt is hedged to Groq
+(OpenAI-compatible) when Gemini is slow or failing; whichever yields a valid line first wins.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -18,6 +23,7 @@ from typing import Any
 import httpx
 from google import genai
 from google.genai import errors, types
+from openai import AsyncOpenAI
 
 from .config import settings
 from .profile import profile_as_text
@@ -57,15 +63,42 @@ def client() -> genai.Client:
     return _client
 
 
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+_groq: AsyncOpenAI | None = None
+
+
+def groq_client() -> AsyncOpenAI:
+    global _groq
+    if _groq is None:
+        _groq = AsyncOpenAI(
+            base_url=GROQ_BASE_URL,
+            api_key=settings.groq_key,
+            max_retries=0,  # the hedge itself is the retry strategy
+            timeout=20.0,
+            http_client=httpx.AsyncClient(
+                timeout=httpx.Timeout(20.0, connect=5.0),
+                limits=httpx.Limits(keepalive_expiry=120.0, max_keepalive_connections=4),
+            ),
+        )
+    return _groq
+
+
 async def warm_up() -> None:
-    """Open (or refresh) the TLS connection before the first utterance. models.get is a
-    metadata call, not a generation request."""
-    try:
-        t0 = time.perf_counter()
-        await client().aio.models.get(model=settings.gemini_model)
-        log.info("Gemini connection warm (%.0f ms)", (time.perf_counter() - t0) * 1000)
-    except Exception as e:  # noqa: BLE001 - warm-up is best effort
-        log.warning("Gemini warm-up failed: %s", e)
+    """Open (or refresh) the TLS connections before the first utterance. These are metadata
+    calls, not generation requests."""
+
+    async def one(name: str, call: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            t0 = time.perf_counter()
+            await call()
+            log.info("%s connection warm (%.0f ms)", name, (time.perf_counter() - t0) * 1000)
+        except Exception as e:  # noqa: BLE001 - warm-up is best effort
+            log.warning("%s warm-up failed: %s", name, e)
+
+    jobs = [one("Gemini", lambda: client().aio.models.get(model=settings.gemini_model))]
+    if settings.groq_configured:
+        jobs.append(one("Groq", lambda: groq_client().models.list()))
+    await asyncio.gather(*jobs)
 
 
 class RateLimited(Exception):
@@ -253,26 +286,17 @@ def parse_line(line: str) -> dict[str, Any] | None:
     return None
 
 
-async def stream_reply_help(
+async def _gemini_deltas(
     ctx: LiveContext,
-    history: list[dict[str, Any]],
-    utterance: str,
-    on_wait: Callable[[float], Awaitable[None]] | None = None,
-    stamps: dict[str, float] | None = None,
-) -> AsyncIterator[dict[str, Any]]:
-    """Yields, each as soon as its line is complete: {'type': 'kind', 'kind'} (quick|open),
-    {'type': 'translation', 'vi'}, then 2 x {'type': 'suggestion', 'index', 'en', 'vi', 'tone',
-    'long'} (S1 short first; then S2 short, or the full answer L for open questions)."""
-    prompt = (
-        f"Conversation so far (most recent last):\n"
-        f"{_transcript_text(history[-HISTORY_TURNS:]) or '(start)'}\n\n"
-        f'They just said: "{utterance}"'
-    )
+    prompt: str,
+    on_wait: Callable[[float], Awaitable[None]] | None,
+    attempts: int,
+) -> AsyncIterator[str]:
+    """Gemini text deltas. attempts=1 (hedged mode): a 429/503 raises right away so the hedge
+    can take over instead of sleeping through a backoff."""
 
     async def open_stream() -> tuple[AsyncIterator[Any], Any]:
         # Errors (e.g. 429) can surface on the first chunk, so pull it inside the retry.
-        if stamps is not None:
-            stamps["c"] = now_ms()  # (c) LLM request sent (last attempt wins)
         it = aiter(
             await client().aio.models.generate_content_stream(
                 model=settings.gemini_model, contents=prompt, config=ctx.config
@@ -284,40 +308,173 @@ async def stream_reply_help(
             first = None
         return it, first
 
-    stream, first = await _with_retries(open_stream, on_wait)
+    stream, first = await _with_retries(open_stream, on_wait, attempts=attempts)
+    try:
+        if first is not None and first.text:
+            yield first.text
+        async for chunk in stream:
+            if chunk.text:
+                yield chunk.text
+    finally:
+        with contextlib.suppress(Exception):
+            await stream.aclose()
 
-    async def chunks() -> AsyncIterator[Any]:
-        if first is not None:
-            yield first
-        async for c in stream:
-            yield c
 
-    buf, index = "", 0
+async def _groq_deltas(ctx: LiveContext, prompt: str) -> AsyncIterator[str]:
+    """Same system prompt and line format on Groq's OpenAI-compatible endpoint."""
+    kwargs: dict[str, Any] = {
+        "model": settings.groq_model,
+        "messages": [
+            {"role": "system", "content": ctx.system},
+            {"role": "user", "content": prompt},
+        ],
+        "stream": True,
+        "temperature": 0.7,
+        "max_tokens": LIVE_MAX_OUTPUT_TOKENS,
+    }
+    if settings.groq_model.startswith("openai/gpt-oss"):
+        # Reasoning model: reasoning tokens arrive in a separate field (ignored here) but
+        # still cost time and count toward max_tokens, so keep effort low and add headroom.
+        kwargs["reasoning_effort"] = "low"
+        kwargs["max_tokens"] = LIVE_MAX_OUTPUT_TOKENS + 400
+    stream = await groq_client().chat.completions.create(**kwargs)
+    async with stream:
+        async for chunk in stream:
+            if chunk.choices and (text := chunk.choices[0].delta.content):
+                yield text
 
-    def emit(p: dict[str, Any]) -> dict[str, Any] | None:
-        nonlocal index
-        if p["type"] == "suggestion":
-            if index >= MAX_SUGGESTIONS:
-                return None
-            p["index"] = index
-            index += 1
-        return p
 
-    async for chunk in chunks():
-        delta = chunk.text or ""
-        if not delta:
-            continue
-        if stamps is not None and "d" not in stamps:
-            stamps["d"] = now_ms()  # (d) first token received
+async def _lines(deltas: AsyncIterator[str], name: str, st: dict[str, Any]):
+    """Provider-agnostic: split a text stream into lines and yield each parsed line."""
+    buf = ""
+    async for delta in deltas:
+        st.setdefault(f"d_{name}", now_ms())  # first token from this provider
         buf += delta
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
-            if (p := parse_line(line)) and (p := emit(p)):
+            if p := parse_line(line):
                 yield p
-        if index >= MAX_SUGGESTIONS:
-            return  # all we need; drop any trailing output
-    if (p := parse_line(buf)) and (p := emit(p)):
+    if p := parse_line(buf):
         yield p
+
+
+_END = object()
+
+
+async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
+    """Hedged request. Gemini starts at once; Groq starts when Gemini has produced no valid
+    line HEDGE_MS after the request (st["c"]), or immediately if Gemini errors (429/503/...).
+    The first provider to yield a valid line wins and the other is cancelled.
+    Yields (provider, parsed_line)."""
+    q: asyncio.Queue = asyncio.Queue()
+    tasks: dict[str, asyncio.Task] = {}
+
+    def start(name: str, gen: AsyncIterator[dict[str, Any]]) -> None:
+        async def pump() -> None:
+            try:
+                async for item in gen:
+                    await q.put((name, item))
+                await q.put((name, _END))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - reported through the queue
+                await q.put((name, e))
+
+        tasks[name] = asyncio.create_task(pump())
+
+    def hedge(reason: str) -> None:
+        if "groq" in tasks:
+            return
+        st["hedge"], st["h"] = reason, now_ms()
+        log.info("Hedge fired (%s) %.0f ms after request", reason, st["h"] - st["c"])
+        start("groq", _lines(_groq_deltas(ctx, prompt), "groq", st))
+
+    start("gemini", _lines(_gemini_deltas(ctx, prompt, None, attempts=1), "gemini", st))
+    deadline = time.monotonic() + settings.hedge_ms / 1000
+    winner: str | None = None
+    failed: dict[str, BaseException] = {}
+    try:
+        while True:
+            timeout = None
+            if winner is None and "groq" not in tasks:
+                timeout = max(0.0, deadline - time.monotonic())
+            try:
+                name, item = await asyncio.wait_for(q.get(), timeout)
+            except TimeoutError:
+                hedge("timer")
+                continue
+            if winner is not None and name != winner:
+                continue  # late output from the cancelled loser
+            if item is _END or isinstance(item, BaseException):
+                if name == winner:
+                    if isinstance(item, BaseException):
+                        raise item
+                    return
+                failed[name] = (
+                    item if isinstance(item, BaseException) else RuntimeError(f"{name}: no output")
+                )
+                log.warning("%s failed before its first line: %s", name, failed[name])
+                if name == "gemini" and "groq" not in tasks:
+                    hedge("error")
+                elif all(n in failed for n in tasks):
+                    raise failed.get("gemini") or failed[name]
+                continue
+            if winner is None:
+                winner = name
+                st["prov"], st["d"] = name, st.get(f"d_{name}")
+                for other, task in tasks.items():
+                    if other != name:
+                        task.cancel()
+            yield name, item
+    finally:
+        for task in tasks.values():
+            task.cancel()
+
+
+async def stream_reply_help(
+    ctx: LiveContext,
+    history: list[dict[str, Any]],
+    utterance: str,
+    on_wait: Callable[[float], Awaitable[None]] | None = None,
+    stamps: dict[str, Any] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Yields, each as soon as its line is complete: {'type': 'kind', 'kind'} (quick|open),
+    {'type': 'translation', 'vi'}, then 2 x {'type': 'suggestion', 'index', 'en', 'vi', 'tone',
+    'long'} (S1 short first; then S2 short, or the full answer L for open questions).
+    Every item carries 'provider'. Stamps: c (request sent; the hedge timer starts here),
+    d (first token of the winning provider), prov, and hedge/h if the hedge fired."""
+    prompt = (
+        f"Conversation so far (most recent last):\n"
+        f"{_transcript_text(history[-HISTORY_TURNS:]) or '(start)'}\n\n"
+        f'They just said: "{utterance}"'
+    )
+    st: dict[str, Any] = stamps if stamps is not None else {}
+    st["c"] = now_ms()  # (c) LLM request sent
+    index = 0
+
+    if settings.groq_configured:
+        source = _race(ctx, prompt, st)
+    else:  # Gemini only, with the usual short 429/5xx backoff
+
+        async def gemini_only():
+            st["prov"] = "gemini"
+            async for item in _lines(_gemini_deltas(ctx, prompt, on_wait, 3), "gemini", st):
+                st.setdefault("d", st.get("d_gemini"))
+                yield "gemini", item
+
+        source = gemini_only()
+
+    async with contextlib.aclosing(source) as lines:
+        async for provider, p in lines:
+            if p["type"] == "suggestion":
+                if index >= MAX_SUGGESTIONS:
+                    break
+                p["index"] = index
+                index += 1
+            p["provider"] = provider
+            yield p
+            if index >= MAX_SUGGESTIONS:
+                break  # all we need; closing the source cancels the provider stream
 
 
 # --------------------------------------------------------------------------- summary

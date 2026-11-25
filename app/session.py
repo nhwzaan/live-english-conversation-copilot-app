@@ -298,7 +298,19 @@ class LiveSession:
     async def run_help(self, turn_id: int, t0: float, uid: str = "") -> None:
         stamps = self.timings.get(uid)
         if stamps is not None:  # a re-fire measures the call that actually answered
-            for k in ("c", "d", "h", "tr_srv", "s1_srv", "s2_srv", "kind", "prov", "hedge"):
+            for k in (
+                "c",
+                "d",
+                "d_gemini",
+                "d_groq",
+                "h",
+                "tr_srv",
+                "s1_srv",
+                "s2_srv",
+                "kind",
+                "prov",
+                "hedge",
+            ):
                 stamps.pop(k, None)
         if not settings.llm_configured:
             await self.send({"type": "error", "message": "GEMINI_API_KEY is not set in .env"})

@@ -32,9 +32,19 @@ class Settings:
     profile_example_path: Path = ROOT / "profile.example.json"
     static_dir: Path = ROOT / "static"
 
+    # Optional hedged fallback (Groq, OpenAI-compatible). Unset key = Gemini only.
+    groq_key: str = os.getenv("GROQ_API_KEY", "")
+    groq_model: str = os.getenv("GROQ_MODEL", "") or "openai/gpt-oss-20b"
+    # Fire Groq too if Gemini has produced no first line this long after the request.
+    hedge_ms: int = _int("HEDGE_MS", 1200)
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.gemini_key)
+
+    @property
+    def groq_configured(self) -> bool:
+        return bool(self.groq_key)
 
 
 settings = Settings()

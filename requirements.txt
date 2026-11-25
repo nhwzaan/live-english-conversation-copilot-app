@@ -2,5 +2,6 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 websockets>=13
 google-genai>=1.20
+openai>=1.50  # Groq hedge (OpenAI-compatible endpoint)
 python-dotenv>=1.0
 cryptography>=42  # only used to generate the self-signed cert for phone/LAN use
