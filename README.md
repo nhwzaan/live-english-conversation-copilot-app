@@ -137,7 +137,9 @@ add a free Groq key:
 **`HEDGE_MS`** (default 1200) sets how long Gemini gets to produce its first output line,
 measured from when the request was sent (speculative requests included). After that, the
 same prompt also goes to Groq. If Gemini returns 429 or 503, it goes to Groq right away.
-Whichever provider produces a valid line first wins and the other is cancelled. Each
+The first provider to produce a suggestion line wins and the other is cancelled. The
+translation is shown from whichever provider gets there first, and a provider that goes
+silent mid-answer is treated as failed. Each
 suggestion card shows a small `gemini`/`groq` tag, and the TIMING line ends with
 `prov=... hedge=yes(timer|error +ms)|no`. With no `GROQ_API_KEY` set, the app uses Gemini
 only, exactly as before. Lower `HEDGE_MS` gives faster fallback but uses more Groq requests.

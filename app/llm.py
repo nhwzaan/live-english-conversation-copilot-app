@@ -387,9 +387,10 @@ _END = object()
 
 
 async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
-    """Hedged request. Gemini starts at once; Groq starts when Gemini has produced no valid
-    line HEDGE_MS after the request (st["c"]), or immediately if Gemini errors (429/503/...).
-    The first provider to yield a valid line wins and the other is cancelled.
+    """Hedged request. Gemini starts at once; Groq starts when Gemini has produced no
+    suggestion line HEDGE_MS after the request (st["c"]), or immediately if Gemini errors
+    (429/503/stall). The first provider to yield a suggestion line (S1/S2/L) wins and the
+    other is cancelled; the first translation line from either provider is forwarded at once.
     Yields (provider, parsed_line)."""
     q: asyncio.Queue = asyncio.Queue()
     tasks: dict[str, asyncio.Task] = {}
@@ -419,6 +420,7 @@ async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
     winner: str | None = None
     failed: dict[str, BaseException] = {}
     held_kind: dict[str, dict[str, Any]] = {}
+    translation_sent = False
     try:
         while True:
             timeout = None
@@ -446,10 +448,18 @@ async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
                     raise failed.get("gemini") or failed[name]
                 continue
             if winner is None:
+                # Only a suggestion line decides the race. Measured on real calls: Gemini can
+                # send K (2 tokens) or even T and then stall for seconds before S1, so
+                # winning on those would leave the user with nothing to say. The first T
+                # from either provider is still shown at once; K is held for the winner.
                 if item["type"] == "kind":
-                    # K is a ~2-token header, not an answer: a provider can emit it and then
-                    # stall, so it doesn't decide the race. Held until this provider wins.
                     held_kind[name] = item
+                    continue
+                if item["type"] == "translation":
+                    if not translation_sent:
+                        translation_sent = True
+                        st["tr_prov"] = name
+                        yield name, item
                     continue
                 winner = name
                 st["prov"], st["d"] = name, st.get(f"d_{name}")
@@ -458,6 +468,8 @@ async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
                         task.cancel()
                 if name in held_kind:
                     yield name, held_kind[name]
+            elif item["type"] == "translation" and translation_sent:
+                continue  # already shown from whichever provider translated first
             yield name, item
     finally:
         for task in tasks.values():

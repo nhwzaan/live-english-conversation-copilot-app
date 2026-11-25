@@ -32,6 +32,17 @@ SENTENCES = [
     "Honestly I think we need more tests before we merge this.",
     "Anyway, what's the weather like in Vietnam right now?",
 ]
+# Used for even rounds (--rounds 2+). Repeating the same sentences is unrealistic: a full
+# answer from round 1 often bounces the same question back, so the repeat matches a shown
+# suggestion and the speaker heuristic (correctly) labels it as the user -> no LLM call.
+SENTENCES_ALT = [
+    "Did you get a chance to look at the ticket I sent you this morning?",
+    "What do you think about working remotely versus going to the office?",
+    "Can we push the release to next week, or is that a problem for you?",
+    "Where would you recommend going if I visit Vietnam for the first time?",
+    "The client says the dashboard is slow again, any idea why?",
+    "Are you joining the team lunch on Friday?",
+]
 
 # In --spec mode, these drafts differ materially from the final -> exercises cancel + re-fire.
 MISS_DRAFTS = {5: "Anyway, what's the weather"}
@@ -76,7 +87,8 @@ async def run(
                     print(f"  {cur['uid']}: {kind} {m.get('message') or m}")
 
         rtask = asyncio.create_task(reader())
-        items = [(r, i, s) for r in range(rounds) for i, s in enumerate(SENTENCES[:n])]
+        sets = [SENTENCES, SENTENCES_ALT]
+        items = [(r, i, s) for r in range(rounds) for i, s in enumerate(sets[r % 2][:n])]
         for k, (r, i, text) in enumerate(items):
             uid = f"b{r + 1}u{i + 1}"
             cur["uid"], cur["batch"] = uid, None
@@ -87,7 +99,7 @@ async def run(
             msg = {"uid": uid, "text": text, "t_start": t0 - 2500, "t_last_word": t0}
             if spec:
                 await asyncio.sleep(stable_ms / 1000)
-                draft = {**msg, "text": MISS_DRAFTS.get(i, text)}
+                draft = {**msg, "text": MISS_DRAFTS.get(i, text) if r % 2 == 0 else text}
                 await ws.send(json.dumps({"type": "draft", **draft}))
                 await asyncio.sleep((final_delay - stable_ms) / 1000)
             else:
