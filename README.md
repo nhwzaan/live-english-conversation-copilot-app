@@ -87,6 +87,29 @@ Notes:
 
 Data lives in `data/sessions.db` (gitignored). Delete the file to clear history.
 
+## Latency
+
+Every utterance logs one line on the server, and the status bar shows the total
+(⏱ last word → first suggestion):
+
+```
+TIMING <uid> "<text>" | a last_word +0 | draft +310 | b final +1017 | c llm_req +311 |
+  d 1st_token +1201 | e translation +1201 | f 1st_sugg +1281 | total a->f 1281ms (b->f 263ms) spec=hit
+```
+
+- **a** is the last time the interim transcript changed. Web Speech gives no word timings, so
+  this is the closest available proxy for the last spoken word. **b** is when Web Speech fires
+  its final result (about 1 s of silence later).
+- **Speculation:** once the interim text has been stable for `SPECULATIVE_MS` (300 ms), the
+  browser sends a draft and Gemini starts right away. If the final result matches it
+  (`spec=hit`), that answer is kept. If it differs materially (`spec=miss`), the call is
+  cancelled and fired again. Set `SPECULATIVE_MS=0` to always wait for the final.
+- **Gemini time to first token (c→d)** is the dominant cost and on the free tier it alternates
+  between about 1 s and 5-7 s depending on load (sometimes 503 "high demand"). When it's slow,
+  no client-side change can hide it.
+- Benchmark without a microphone (the STT timings are simulated, Gemini calls are real):
+  `python scripts/bench_latency.py --spec --url ws://localhost:8000/ws`
+
 ## Privacy
 
 - **Speech recognition:** the app itself never uploads audio, but Chrome's Web Speech API
