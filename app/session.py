@@ -1,10 +1,17 @@
-"""One live WebSocket connection: audio -> Azure Speech -> transcript turns -> LLM suggestions.
+"""One live WebSocket connection: final utterances (text) -> transcript turns -> Gemini help.
 
-Wire protocol (JSON text frames, plus binary frames = PCM16 mono 16 kHz audio):
-  client -> server: hello{session_id?}, ping{t}, set_speaker{turn_id, speaker},
-                    suggest{turn_id}, force_speaker{speaker: null|'me'|'them'}, stop
-  server -> client: session, pong, status, partial, turn, suggestions_start,
-                    suggestion_partial, suggestion, suggestions_done, error, stopped
+STT runs in the browser, so this layer only sees text. Any future STT provider (browser- or
+server-side) just has to produce `utterance` events with the same shape.
+
+Wire protocol (JSON text frames):
+  client -> server:
+    hello{session_id?}            start a new session, or resume after a reconnect
+    utterance{text, t_start, t_end}   final STT result; t_* = epoch ms (for silence gaps)
+    set_speaker{turn_id, speaker} / suggest{turn_id} / force_speaker{speaker|null}
+    ping{t} / stop
+  server -> client:
+    session, pong, turn, translation, suggestions_start, suggestion_partial, suggestion,
+    suggestions_done, rate_limited, speaker_set, error, stopped
 """
 
 import asyncio
@@ -21,7 +28,6 @@ from fastapi import WebSocket, WebSocketDisconnect
 from . import db, llm
 from .config import settings
 from .profile import load_profile
-from .speech import SpeechEvent, TranslationStream
 
 log = logging.getLogger(__name__)
 
@@ -36,34 +42,25 @@ def _words(s: str) -> list[str]:
 class LiveSession:
     def __init__(self, ws: WebSocket):
         self.ws = ws
-        self.loop = asyncio.get_running_loop()
-        self.events: asyncio.Queue[SpeechEvent] = asyncio.Queue()
         self.send_lock = asyncio.Lock()
-        self.sid: str = ""
+        self.sid = ""
         self.profile: dict[str, Any] = {}
-        self.stream: TranslationStream | None = None
-        self.generation = 0
-        self.restart_task: asyncio.Task | None = None
-        self.restart_attempts = 0
-        self.closing = False
         # current turn
         self.turn_id: int | None = None
         self.turn_speaker = ""
         self.turn_en = ""
-        self.turn_vi = ""
-        self.turn_end_ms = 0
-        self.turn_generation = -1
-        # suggestions
-        self.suggest_task: asyncio.Task | None = None
+        self.turn_end_ms = 0.0
+        # help (translation + suggestions)
+        self.help_task: asyncio.Task | None = None
         self.shown: list[tuple[float, set[str]]] = []
         self.force_speaker: str | None = None
-
-    # --- plumbing -----------------------------------------------------------
 
     async def send(self, msg: dict[str, Any]) -> None:
         async with self.send_lock:
             with contextlib.suppress(Exception):
                 await self.ws.send_json(msg)
+
+    # --- connection -------------------------------------------------------------
 
     async def run(self) -> None:
         await self.ws.accept()
@@ -72,13 +69,16 @@ class LiveSession:
         except (TimeoutError, WebSocketDisconnect, ValueError):
             await self.ws.close(code=1002)
             return
-        if hello.get("type") != "hello":
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
             await self.ws.close(code=1002)
             return
 
         resume = hello.get("session_id")
         if resume and db.session_exists(resume):
             self.sid, resumed = resume, True
+            if last := db.turns_before(self.sid, 2**62, limit=1):
+                self.turn_id, self.turn_speaker = last[0]["id"], last[0]["speaker"]
+                self.turn_en = last[0]["text_en"]
         else:
             self.sid, resumed = db.create_session(), False
         self.profile = load_profile()
@@ -87,121 +87,64 @@ class LiveSession:
                 "type": "session",
                 "session_id": self.sid,
                 "resumed": resumed,
-                "speech_configured": settings.speech_configured,
-                "openai_configured": settings.openai_configured,
+                "llm_configured": settings.llm_configured,
+                "model": settings.gemini_model,
             }
         )
         log.info("Session %s %s", self.sid, "resumed" if resumed else "started")
-
-        if settings.speech_configured:
-            await self.start_recognizer()
-        else:
-            await self.send(
-                {
-                    "type": "status",
-                    "speech": "unconfigured",
-                    "detail": "AZURE_SPEECH_KEY / AZURE_SPEECH_REGION missing in .env",
-                }
-            )
-
-        consumer = asyncio.create_task(self.consume_events())
         try:
             await self.receive_loop()
+        except WebSocketDisconnect:
+            pass
         finally:
-            self.closing = True
-            consumer.cancel()
-            for t in (self.suggest_task, self.restart_task):
-                if t:
-                    t.cancel()
-            if self.stream:
-                await self.stream.stop()
+            if self.help_task:
+                self.help_task.cancel()
             log.info("Session %s connection closed", self.sid)
 
     async def receive_loop(self) -> None:
         while True:
-            msg = await self.ws.receive()
-            if msg["type"] == "websocket.disconnect":
-                return
-            if (data := msg.get("bytes")) is not None:
-                if self.stream:
-                    self.stream.write(data)
-                continue
-            if (text := msg.get("text")) is None:
-                continue
+            text = await self.ws.receive_text()
             try:
                 cmd = json.loads(text)
             except ValueError:
                 continue
-            kind = cmd.get("type")
-            if kind == "ping":
-                await self.send({"type": "pong", "t": cmd.get("t")})
-            elif kind == "set_speaker":
-                await self.set_speaker(int(cmd["turn_id"]), cmd.get("speaker", "them"))
-            elif kind == "suggest":
-                self.schedule_suggestions(int(cmd["turn_id"]), time.monotonic())
-            elif kind == "force_speaker":
-                sp = cmd.get("speaker")
-                self.force_speaker = sp if sp in ("me", "them") else None
-            elif kind == "stop":
-                db.end_session(self.sid)
-                await self.send({"type": "stopped", "session_id": self.sid})
-                await self.ws.close()
+            if not isinstance(cmd, dict):
+                continue
+            try:
+                await self.dispatch(cmd)
+            except (KeyError, TypeError, ValueError) as e:
+                await self.send({"type": "error", "message": f"Bad message: {e}"})
+            if cmd.get("type") == "stop":
                 return
 
-    # --- recognizer lifecycle -----------------------------------------------
-
-    async def start_recognizer(self) -> None:
-        self.generation += 1
-        stream = TranslationStream(self.loop, self.events, self.generation)
-        try:
-            await stream.start()
-        except Exception as e:  # noqa: BLE001
-            log.warning("Recognizer start failed: %s", e)
-            await self.send({"type": "status", "speech": "error", "detail": str(e)})
-            self.schedule_restart()
-            return
-        self.stream = stream
-        self.restart_attempts = 0
-        await self.send({"type": "status", "speech": "listening"})
-
-    def schedule_restart(self) -> None:
-        if self.closing or (self.restart_task and not self.restart_task.done()):
-            return
-
-        async def restart() -> None:
-            delay = min(10, 2**self.restart_attempts)
-            self.restart_attempts += 1
-            await self.send({"type": "status", "speech": "restarting", "retry_in": delay})
-            old, self.stream = self.stream, None
-            if old:
-                await old.stop()
-            await asyncio.sleep(delay)
-            if not self.closing:
-                await self.start_recognizer()
-
-        self.restart_task = asyncio.create_task(restart())
-
-    async def consume_events(self) -> None:
-        while True:
-            ev = await self.events.get()
-            if ev.generation != self.generation:
-                continue  # stale event from a recognizer we replaced
-            try:
-                if ev.kind == "partial":
-                    await self.send({"type": "partial", "en": ev.en, "vi": ev.vi})
-                elif ev.kind == "final":
-                    await self.on_final(ev)
-                elif ev.kind in ("error", "stopped"):
-                    await self.send({"type": "status", "speech": "error", "detail": ev.detail})
-                    self.schedule_restart()
-            except Exception:
-                log.exception("Error handling speech event")
+    async def dispatch(self, cmd: dict[str, Any]) -> None:
+        kind = cmd.get("type")
+        if kind == "utterance":
+            now = time.time() * 1000
+            await self.on_utterance(
+                str(cmd["text"]),
+                float(cmd.get("t_start") or now),
+                float(cmd.get("t_end") or now),
+            )
+        elif kind == "ping":
+            await self.send({"type": "pong", "t": cmd.get("t")})
+        elif kind == "set_speaker":
+            await self.set_speaker(int(cmd["turn_id"]), cmd.get("speaker", "them"))
+        elif kind == "suggest":
+            self.schedule_help(int(cmd["turn_id"]))
+        elif kind == "force_speaker":
+            sp = cmd.get("speaker")
+            self.force_speaker = sp if sp in ("me", "them") else None
+        elif kind == "stop":
+            db.end_session(self.sid)
+            await self.send({"type": "stopped", "session_id": self.sid})
+            await self.ws.close()
 
     # --- turns ----------------------------------------------------------------
 
     def guess_speaker(self, text: str) -> str:
-        """No diarization: if what was just said closely matches a suggestion we showed,
-        it's almost certainly the user reading it out. Otherwise assume the other person."""
+        """No diarization: if the utterance closely matches a suggestion we just showed, it's
+        almost certainly the user reading it out. Otherwise assume the other person."""
         if self.force_speaker:
             return self.force_speaker
         words = _words(text)
@@ -214,37 +157,36 @@ class LiveSession:
                     return "me"
         return "them"
 
-    async def on_final(self, ev: SpeechEvent) -> None:
-        t_final = time.monotonic()
-        speaker = self.guess_speaker(ev.en)
+    async def on_utterance(self, text: str, t_start: float, t_end: float) -> None:
+        text = text.strip()
+        if not text:
+            return
+        speaker = self.guess_speaker(text)
         new_turn = (
             self.turn_id is None
-            or ev.generation != self.turn_generation
             or speaker != self.turn_speaker
-            or ev.start_ms - self.turn_end_ms > settings.turn_gap_ms
+            or t_start - self.turn_end_ms > settings.turn_gap_ms
         )
         if new_turn:
-            self.turn_en, self.turn_vi, self.turn_speaker = ev.en, ev.vi, speaker
-            self.turn_id = db.add_turn(self.sid, speaker, ev.en, ev.vi)
+            self.turn_en, self.turn_speaker = text, speaker
+            self.turn_id = db.add_turn(self.sid, speaker, text, "")
         else:
-            self.turn_en = f"{self.turn_en} {ev.en}".strip()
-            self.turn_vi = f"{self.turn_vi} {ev.vi}".strip()
-            db.update_turn(self.turn_id, self.turn_en, self.turn_vi)
-        self.turn_end_ms, self.turn_generation = ev.end_ms, ev.generation
+            self.turn_en = f"{self.turn_en} {text}"
+            db.update_turn(self.turn_id, self.turn_en, None)
+        self.turn_end_ms = t_end
         await self.send(
             {
                 "type": "turn",
                 "turn_id": self.turn_id,
                 "speaker": speaker,
                 "en": self.turn_en,
-                "vi": self.turn_vi,
                 "new": new_turn,
             }
         )
         if speaker == "them":
-            self.schedule_suggestions(self.turn_id, t_final)
-        elif self.suggest_task and not self.suggest_task.done():
-            self.suggest_task.cancel()  # user is answering; stop generating
+            self.schedule_help(self.turn_id)
+        elif self.help_task and not self.help_task.done():
+            self.help_task.cancel()  # user is answering; stop generating
 
     async def set_speaker(self, turn_id: int, speaker: str) -> None:
         if speaker not in ("me", "them"):
@@ -254,32 +196,50 @@ class LiveSession:
             self.turn_speaker = speaker
         await self.send({"type": "speaker_set", "turn_id": turn_id, "speaker": speaker})
         if speaker == "them":
-            self.schedule_suggestions(turn_id, time.monotonic())
+            self.schedule_help(turn_id)
 
-    # --- suggestions ------------------------------------------------------------
+    # --- translation + suggestions (one Gemini call) -----------------------------
 
-    def schedule_suggestions(self, turn_id: int, t0: float) -> None:
-        if self.suggest_task and not self.suggest_task.done():
-            self.suggest_task.cancel()
-        self.suggest_task = asyncio.create_task(self.run_suggestions(turn_id, t0))
+    def schedule_help(self, turn_id: int) -> None:
+        if self.help_task and not self.help_task.done():
+            self.help_task.cancel()
+        self.help_task = asyncio.create_task(self.run_help(turn_id, time.monotonic()))
 
-    async def run_suggestions(self, turn_id: int, t0: float) -> None:
-        batch = uuid.uuid4().hex[:8]
-        if not settings.openai_configured:
-            await self.send({"type": "error", "message": "Azure OpenAI is not configured in .env"})
+    async def run_help(self, turn_id: int, t0: float) -> None:
+        if not settings.llm_configured:
+            await self.send({"type": "error", "message": "GEMINI_API_KEY is not set in .env"})
             return
         turn = db.get_turn(turn_id)
         if not turn or not turn["text_en"].strip():
             return
+        batch = uuid.uuid4().hex[:8]
         history = db.turns_before(self.sid, turn_id)
         await self.send({"type": "suggestions_start", "batch": batch, "turn_id": turn_id})
+
+        async def on_wait(seconds: float) -> None:
+            await self.send({"type": "rate_limited", "retry_in": seconds, "gave_up": False})
+
         first_ms: int | None = None
         count = 0
         try:
-            async for item in llm.stream_suggestions(self.profile, history, turn["text_en"]):
+            async for item in llm.stream_reply_help(
+                self.profile, history, turn["text_en"], on_wait
+            ):
                 if first_ms is None:
                     first_ms = int((time.monotonic() - t0) * 1000)
-                if item["type"] == "partial":
+                kind = item["type"]
+                if kind in ("translation", "translation_partial"):
+                    if kind == "translation":
+                        db.update_turn(turn_id, None, item["vi"])
+                    await self.send(
+                        {
+                            "type": "translation",
+                            "turn_id": turn_id,
+                            "vi": item["vi"],
+                            "partial": kind == "translation_partial",
+                        }
+                    )
+                elif kind == "partial":
                     await self.send(
                         {
                             "type": "suggestion_partial",
@@ -288,30 +248,32 @@ class LiveSession:
                             "en": item["en"],
                         }
                     )
-                    continue
-                sug_id = db.add_suggestion(
-                    self.sid, turn_id, batch, item["index"], item["en"], item["vi"],
-                    item["tone"], first_ms,
-                )  # fmt: skip
-                self.shown.append((time.time(), set(_words(item["en"]))))
-                count += 1
-                await self.send(
-                    {
-                        "type": "suggestion",
-                        "batch": batch,
-                        "id": sug_id,
-                        "index": item["index"],
-                        "en": item["en"],
-                        "vi": item["vi"],
-                        "tone": item["tone"],
-                    }
-                )
+                else:
+                    sug_id = db.add_suggestion(
+                        self.sid, turn_id, batch, item["index"], item["en"], item["vi"],
+                        item["tone"], first_ms,
+                    )  # fmt: skip
+                    self.shown.append((time.time(), set(_words(item["en"]))))
+                    count += 1
+                    await self.send(
+                        {
+                            "type": "suggestion",
+                            "batch": batch,
+                            "id": sug_id,
+                            "index": item["index"],
+                            "en": item["en"],
+                            "vi": item["vi"],
+                            "tone": item["tone"],
+                        }
+                    )
         except asyncio.CancelledError:
             await self.send({"type": "suggestions_done", "batch": batch, "cancelled": True})
             raise
-        except Exception as e:  # noqa: BLE001
-            log.warning("Suggestion error: %s", e)
-            await self.send({"type": "error", "message": f"Suggestion failed: {e}"})
+        except llm.RateLimited as e:
+            await self.send({"type": "rate_limited", "retry_in": e.retry_in, "gave_up": True})
+        except Exception as e:  # noqa: BLE001 - surface any provider error to the UI
+            log.warning("Gemini error: %s", e)
+            await self.send({"type": "error", "message": f"Gemini error: {e}"})
         await self.send(
             {
                 "type": "suggestions_done",

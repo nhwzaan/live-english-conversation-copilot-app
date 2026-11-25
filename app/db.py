@@ -134,9 +134,11 @@ def add_turn(sid: str, speaker: str, en: str, vi: str) -> int:
     return int(cur.lastrowid)
 
 
-def update_turn(turn_id: int, en: str, vi: str) -> None:
+def update_turn(turn_id: int, en: str | None, vi: str | None) -> None:
+    """Update English and/or Vietnamese text; None leaves that column unchanged."""
     _exec(
-        "UPDATE turns SET text_en = ?, text_vi = ?, updated_at = ? WHERE id = ?",
+        "UPDATE turns SET text_en = COALESCE(?, text_en), text_vi = COALESCE(?, text_vi), "
+        "updated_at = ? WHERE id = ?",
         (en, vi, time.time(), turn_id),
     )
 

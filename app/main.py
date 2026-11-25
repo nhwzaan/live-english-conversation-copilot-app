@@ -19,10 +19,10 @@ log = logging.getLogger("copilot")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.conn()
-    if not settings.speech_configured:
-        log.warning("Azure Speech not configured (.env AZURE_SPEECH_KEY/REGION)")
-    if not settings.openai_configured:
-        log.warning("Azure OpenAI not configured (.env AZURE_OPENAI_*)")
+    if settings.llm_configured:
+        log.info("Using Gemini model %s", settings.gemini_model)
+    else:
+        log.warning("GEMINI_API_KEY not set in .env; translation and suggestions are disabled")
     yield
 
 
@@ -38,8 +38,8 @@ def index() -> FileResponse:
 def health() -> dict:
     return {
         "ok": True,
-        "speech_configured": settings.speech_configured,
-        "openai_configured": settings.openai_configured,
+        "llm_configured": settings.llm_configured,
+        "model": settings.gemini_model,
     }
 
 
@@ -63,12 +63,15 @@ async def session_summary(sid: str, refresh: bool = False) -> dict:
         raise HTTPException(404, "Session not found")
     if s["summary"] and not refresh:
         return s["summary"]
-    if not settings.openai_configured:
-        raise HTTPException(503, "Azure OpenAI is not configured")
+    if not settings.llm_configured:
+        raise HTTPException(503, "GEMINI_API_KEY is not set in .env")
     if not any(t["text_en"].strip() for t in s["turns"]):
         raise HTTPException(400, "Session has no transcript yet")
     try:
         summary = await llm.summarize_session(load_profile(), s)
+    except llm.RateLimited as e:
+        wait = f" Try again in ~{int(e.retry_in)}s." if e.retry_in else " Wait a moment."
+        raise HTTPException(429, "Gemini free-tier rate limit hit." + wait) from e
     except Exception as e:
         log.exception("Summary failed")
         raise HTTPException(502, f"Summary failed: {e}") from e
