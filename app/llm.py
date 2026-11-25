@@ -1,8 +1,10 @@
 """Gemini: one streamed call per utterance (translation + reply suggestions), and summaries.
 
-The model answers in JSON Lines so we can forward each piece the moment its line completes:
-    {"translation": "<Vietnamese translation of what they said>"}
-    {"en": "...", "vi": "...", "tone": "casual"}   x 2-3
+The live call answers in a plain line format so each line can be rendered the moment it
+completes, with the translation first:
+    T: <Vietnamese translation of what they said>
+    S1: <reply> | <Vietnamese meaning> | <casual|neutral|formal>
+    S2: <reply> | <Vietnamese meaning> | <tone>
 """
 
 import asyncio
@@ -13,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+import httpx
 from google import genai
 from google.genai import errors, types
 
@@ -21,20 +24,48 @@ from .profile import profile_as_text
 
 log = logging.getLogger(__name__)
 
+MAX_SUGGESTIONS = 2
+LIVE_MAX_OUTPUT_TOKENS = 220  # T line + 2 short suggestions with Vietnamese, plus slack
+HISTORY_TURNS = 8
+
 
 def now_ms() -> float:
     return time.time() * 1000
 
 
 _client: genai.Client | None = None
-_thinking_supported = True  # flipped off if the model rejects thinking_config
+_thinking_supported = True  # flipped off if the model rejects thinking_config entirely
+# Lowest thinking levels to try for "off" on Gemini 3.x; some models reject MINIMAL
+# ("Thinking level MINIMAL is not supported for this model"), so step up one on rejection.
+_OFF_LADDER = ("minimal", "low")
+_off_rung = 0
 
 
 def client() -> genai.Client:
+    """One process-wide client = one pooled HTTPS connection to Gemini. httpx's default
+    keep-alive (5 s) would drop it between utterances, so keep idle connections longer."""
     global _client
     if _client is None:
-        _client = genai.Client(api_key=settings.gemini_key)
+        http = httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0, connect=5.0),
+            limits=httpx.Limits(keepalive_expiry=120.0, max_keepalive_connections=4),
+        )
+        _client = genai.Client(
+            api_key=settings.gemini_key,
+            http_options=types.HttpOptions(httpx_async_client=http),
+        )
     return _client
+
+
+async def warm_up() -> None:
+    """Open (or refresh) the TLS connection before the first utterance. models.get is a
+    metadata call, not a generation request."""
+    try:
+        t0 = time.perf_counter()
+        await client().aio.models.get(model=settings.gemini_model)
+        log.info("Gemini connection warm (%.0f ms)", (time.perf_counter() - t0) * 1000)
+    except Exception as e:  # noqa: BLE001 - warm-up is best effort
+        log.warning("Gemini warm-up failed: %s", e)
 
 
 class RateLimited(Exception):
@@ -52,7 +83,9 @@ def _thinking_config(level: str) -> types.ThinkingConfig | None:
         return None
     if settings.gemini_model.startswith("gemini-2"):
         return types.ThinkingConfig(thinking_budget=0 if level in ("off", "minimal") else None)
-    return types.ThinkingConfig(thinking_level="minimal" if level == "off" else level)
+    if level in ("off", "minimal"):
+        level = _OFF_LADDER[_off_rung]
+    return types.ThinkingConfig(thinking_level=level)
 
 
 def _config(system: str, thinking: str, **kw: Any) -> types.GenerateContentConfig:
@@ -73,18 +106,22 @@ async def _with_retries(
 ) -> Any:
     """Free tier returns 429 often. Retry briefly with backoff; give up quickly because a
     suggestion that arrives 20 s late is useless in a live conversation."""
-    global _thinking_supported
-    for i in range(attempts):
+    global _thinking_supported, _off_rung
+    for i in range(attempts + len(_OFF_LADDER)):
         try:
             return await make()
         except errors.APIError as e:
             if e.code == 400 and _thinking_supported and "think" in str(e).lower():
-                log.info("Model rejected thinking_config; retrying without it")
-                _thinking_supported = False
+                if _off_rung + 1 < len(_OFF_LADDER):
+                    _off_rung += 1
+                    log.info("Model rejected thinking level; trying %s", _OFF_LADDER[_off_rung])
+                else:
+                    _thinking_supported = False
+                    log.info("Model rejected thinking_config; retrying without it")
                 continue
             if e.code == 429 or (e.code and e.code >= 500):
                 hinted = _retry_delay(e)
-                if i == attempts - 1 or (hinted and hinted > 8):
+                if i >= attempts - 1 or (hinted and hinted > 8):
                     if e.code == 429:
                         raise RateLimited(hinted) from e
                     raise
@@ -103,27 +140,46 @@ async def _with_retries(
 
 LIVE_SYSTEM = """You are a live conversation copilot for a Vietnamese speaker in a real-time \
 spoken English conversation (in person or on a Teams call). The other person just finished \
-an utterance. Do two things, fast.
+an utterance. Respond FAST.
 
 About the user:
 {profile}
 
 1. Translate what they just said into natural Vietnamese (meaning, not word-for-word).
-2. Suggest replies the user can SAY OUT LOUD right now:
-- Exactly 3 replies (2 if the utterance is trivial like "thanks" or "bye").
-- Natural, spoken, conversational English a fluent colleague would say. Short: usually 1 \
-sentence, max 2. No textbook phrasing, no stiff formality, no emoji.
-- Meaningfully different (e.g. agree / ask a follow-up / give an update or politely push back).
-- Avoid the user's overused phrases. Prefer grammar the user can say easily.
-- If they asked a question, at least one reply answers it directly (use a placeholder like \
+2. Suggest exactly 2 replies the user can SAY OUT LOUD right now:
+- Natural, spoken, conversational English a fluent colleague would say. Short: one \
+sentence, rarely two. No textbook phrasing, no stiff formality, no emoji.
+- The two must differ meaningfully (e.g. answer/agree vs. follow-up question or polite \
+push-back). Avoid the user's overused phrases. Prefer grammar the user can say easily.
+- If they asked a question, the first reply answers it directly (use a placeholder like \
 "[day]" only if you truly cannot know the fact).
-- "vi" is a short natural Vietnamese meaning; "tone" is one of casual, neutral, formal.
 
-Output ONLY JSON Lines (one JSON object per line, no code fences, no other text):
-{{"translation": "..."}}
-{{"en": "...", "vi": "...", "tone": "casual"}}
-{{"en": "...", "vi": "...", "tone": "neutral"}}
-{{"en": "...", "vi": "...", "tone": "formal"}}"""
+Output EXACTLY these 3 lines and nothing else (no markdown, no blank lines, no quotes):
+T: <Vietnamese translation>
+S1: <English reply> | <short Vietnamese meaning> | <casual|neutral|formal>
+S2: <English reply> | <short Vietnamese meaning> | <casual|neutral|formal>"""
+
+
+class LiveContext:
+    """Per-session constant prefix: system prompt (incl. profile) and request config are
+    built once and reused byte-identical for every call, so only the transcript changes.
+    (Gemini caches repeated prefixes implicitly once they pass the model's minimum size.)"""
+
+    def __init__(self, profile: dict[str, Any]):
+        self.system = LIVE_SYSTEM.format(profile=profile_as_text(profile))
+        self._cfg: dict[tuple, types.GenerateContentConfig] = {}
+
+    @property
+    def config(self) -> types.GenerateContentConfig:
+        key = (_thinking_supported, _off_rung)
+        if key not in self._cfg:  # rebuilt only if the model rejects a thinking level
+            self._cfg[key] = _config(
+                self.system,
+                "off",  # translate + suggest needs no reasoning; thinking = pure latency
+                temperature=0.7,
+                max_output_tokens=LIVE_MAX_OUTPUT_TOKENS,
+            )
+        return self._cfg[key]
 
 
 def _transcript_text(turns: list[dict[str, Any]]) -> str:
@@ -131,47 +187,41 @@ def _transcript_text(turns: list[dict[str, Any]]) -> str:
     return "\n".join(f"{who.get(t['speaker'], t['speaker'])}: {t['text_en']}" for t in turns)
 
 
-_PARTIAL = re.compile(r'"(en|translation)"\s*:\s*"((?:[^"\\]|\\.)*)')
+_T_LINE = re.compile(r"^\W*T\W*:\s*(.+)$", re.I)
+_S_LINE = re.compile(r"^\W*S\s*\d\W*:\s*(.+)$", re.I)
+_TONES = ("casual", "neutral", "formal")
 
 
-def _unescape(s: str) -> str:
-    try:
-        return json.loads(f'"{s}"')
-    except json.JSONDecodeError:
-        return s.replace('\\"', '"')
-
-
-def _parse_line(line: str) -> dict[str, Any] | None:
-    line = line.strip().strip(",").removeprefix("```json").strip("`").strip()
-    if not line.startswith("{"):
+def parse_line(line: str) -> dict[str, Any] | None:
+    line = line.strip().replace("**", "")
+    if not line:
         return None
-    try:
-        obj = json.loads(line)
-    except json.JSONDecodeError:
-        return None
-    if "translation" in obj:
-        return {"type": "translation", "vi": str(obj["translation"]).strip()}
-    en = str(obj.get("en", "")).strip()
-    if not en:
-        return None
-    tone = str(obj.get("tone", "neutral")).lower()
-    if tone not in ("casual", "neutral", "formal"):
-        tone = "neutral"
-    return {"type": "suggestion", "en": en, "vi": str(obj.get("vi", "")).strip(), "tone": tone}
+    if m := _T_LINE.match(line):
+        return {"type": "translation", "vi": m.group(1).strip()}
+    if m := _S_LINE.match(line):
+        parts = [p.strip() for p in m.group(1).split("|")]
+        en = parts[0].strip('"')
+        if not en:
+            return None
+        vi = parts[1] if len(parts) > 1 else ""
+        tone = parts[2].lower().strip(" .") if len(parts) > 2 else "neutral"
+        tone = tone if tone in _TONES else "neutral"
+        return {"type": "suggestion", "en": en, "vi": vi, "tone": tone}
+    return None
 
 
 async def stream_reply_help(
-    profile: dict[str, Any],
+    ctx: LiveContext,
     history: list[dict[str, Any]],
     utterance: str,
     on_wait: Callable[[float], Awaitable[None]] | None = None,
     stamps: dict[str, float] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Yields, as they stream in:
-    {'type': 'translation_partial', 'vi'} / {'type': 'translation', 'vi'}
-    {'type': 'partial', 'index', 'en'} / {'type': 'suggestion', 'index', 'en', 'vi', 'tone'}"""
+    """Yields {'type': 'translation', 'vi'} then {'type': 'suggestion', 'index', 'en', 'vi',
+    'tone'} x2, each as soon as its line is complete."""
     prompt = (
-        f"Conversation so far (most recent last):\n{_transcript_text(history) or '(start)'}\n\n"
+        f"Conversation so far (most recent last):\n"
+        f"{_transcript_text(history[-HISTORY_TURNS:]) or '(start)'}\n\n"
         f'They just said: "{utterance}"'
     )
 
@@ -179,17 +229,11 @@ async def stream_reply_help(
         # Errors (e.g. 429) can surface on the first chunk, so pull it inside the retry.
         if stamps is not None:
             stamps["c"] = now_ms()  # (c) LLM request sent (last attempt wins)
-        it = await client().aio.models.generate_content_stream(
-            model=settings.gemini_model,
-            contents=prompt,
-            config=_config(
-                LIVE_SYSTEM.format(profile=profile_as_text(profile)),
-                "off",  # live call: translate + suggest needs no reasoning; thinking = latency
-                temperature=0.7,
-                max_output_tokens=600,
-            ),
+        it = aiter(
+            await client().aio.models.generate_content_stream(
+                model=settings.gemini_model, contents=prompt, config=ctx.config
+            )
         )
-        it = aiter(it)
         try:
             first = await anext(it)
         except StopAsyncIteration:
@@ -204,14 +248,16 @@ async def stream_reply_help(
         async for c in stream:
             yield c
 
-    buf, index, last_partial = "", 0, ""
+    buf, index = "", 0
 
-    def emit(parsed: dict[str, Any]) -> dict[str, Any]:
+    def emit(p: dict[str, Any]) -> dict[str, Any] | None:
         nonlocal index
-        if parsed["type"] == "suggestion":
-            parsed["index"] = index
+        if p["type"] == "suggestion":
+            if index >= MAX_SUGGESTIONS:
+                return None
+            p["index"] = index
             index += 1
-        return parsed
+        return p
 
     async for chunk in chunks():
         delta = chunk.text or ""
@@ -222,19 +268,12 @@ async def stream_reply_help(
         buf += delta
         while "\n" in buf:
             line, buf = buf.split("\n", 1)
-            if (p := _parse_line(line)) is not None:
-                last_partial = ""
-                yield emit(p)
-        m = _PARTIAL.search(buf)
-        if m and m.group(2) != last_partial:
-            last_partial = m.group(2)
-            text = _unescape(last_partial)
-            if m.group(1) == "translation":
-                yield {"type": "translation_partial", "vi": text}
-            else:
-                yield {"type": "partial", "index": index, "en": text}
-    if (p := _parse_line(buf)) is not None:
-        yield emit(p)
+            if (p := parse_line(line)) and (p := emit(p)):
+                yield p
+        if index >= MAX_SUGGESTIONS:
+            return  # all we need; drop any trailing output
+    if (p := parse_line(buf)) and (p := emit(p)):
+        yield p
 
 
 # --------------------------------------------------------------------------- summary

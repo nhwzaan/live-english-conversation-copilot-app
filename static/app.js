@@ -289,7 +289,7 @@ function startBatch(m) {
   $("#sugg-for").textContent = en ? `Re: “${en.textContent}”` : "";
   $("#sugg-meta").textContent = "thinking…";
   sugg().replaceChildren();
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const sk = el("div", "card skeleton");
     sk.dataset.index = i;
     sk.append(el("div", "bar"), el("div", "bar"));

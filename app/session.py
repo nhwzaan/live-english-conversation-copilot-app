@@ -44,7 +44,8 @@ class LiveSession:
         self.ws = ws
         self.send_lock = asyncio.Lock()
         self.sid = ""
-        self.profile: dict[str, Any] = {}
+        self.ctx: llm.LiveContext | None = None
+        self.warm_task: asyncio.Task | None = None
         # current turn
         self.turn_id: int | None = None
         self.turn_speaker = ""
@@ -83,7 +84,9 @@ class LiveSession:
                 self.turn_en = last[0]["text_en"]
         else:
             self.sid, resumed = db.create_session(), False
-        self.profile = load_profile()
+        self.ctx = llm.LiveContext(load_profile())  # constant prompt prefix for this session
+        if settings.llm_configured:
+            self.warm_task = asyncio.create_task(self.keep_warm())
         await self.send(
             {
                 "type": "session",
@@ -99,8 +102,9 @@ class LiveSession:
         except WebSocketDisconnect:
             pass
         finally:
-            if self.help_task:
-                self.help_task.cancel()
+            for t in (self.help_task, self.warm_task):
+                if t:
+                    t.cancel()
             log.info("Session %s connection closed", self.sid)
 
     async def receive_loop(self) -> None:
@@ -149,6 +153,13 @@ class LiveSession:
             db.end_session(self.sid)
             await self.send({"type": "stopped", "session_id": self.sid})
             await self.ws.close()
+
+    async def keep_warm(self) -> None:
+        """Keep the pooled HTTPS connection to Gemini open while the session is live, so no
+        utterance pays for a fresh TCP + TLS handshake."""
+        while True:
+            await llm.warm_up()
+            await asyncio.sleep(60)
 
     # --- turns ----------------------------------------------------------------
 
@@ -236,53 +247,36 @@ class LiveSession:
         count = 0
         try:
             async for item in llm.stream_reply_help(
-                self.profile, history, turn["text_en"], on_wait, stamps
+                self.ctx, history, turn["text_en"], on_wait, stamps
             ):
                 if first_ms is None:
                     first_ms = int((time.monotonic() - t0) * 1000)
-                kind = item["type"]
-                if kind in ("translation", "translation_partial"):
-                    if kind == "translation":
-                        db.update_turn(turn_id, None, item["vi"])
-                        if stamps is not None:
-                            stamps.setdefault("tr_srv", llm.now_ms())
-                    await self.send(
-                        {
-                            "type": "translation",
-                            "turn_id": turn_id,
-                            "vi": item["vi"],
-                            "partial": kind == "translation_partial",
-                        }
-                    )
-                elif kind == "partial":
-                    await self.send(
-                        {
-                            "type": "suggestion_partial",
-                            "batch": batch,
-                            "index": item["index"],
-                            "en": item["en"],
-                        }
-                    )
-                else:
-                    sug_id = db.add_suggestion(
-                        self.sid, turn_id, batch, item["index"], item["en"], item["vi"],
-                        item["tone"], first_ms,
-                    )  # fmt: skip
-                    self.shown.append((time.time(), set(_words(item["en"]))))
+                # Send first, persist second: the UI must not wait on the SQLite commit.
+                if item["type"] == "translation":
+                    await self.send({"type": "translation", "turn_id": turn_id, "vi": item["vi"]})
                     if stamps is not None:
-                        stamps.setdefault("s1_srv", llm.now_ms())
-                    count += 1
+                        stamps.setdefault("tr_srv", llm.now_ms())
+                    db.update_turn(turn_id, None, item["vi"])
+                else:
                     await self.send(
                         {
                             "type": "suggestion",
                             "batch": batch,
-                            "id": sug_id,
+                            "uid": uid,
                             "index": item["index"],
                             "en": item["en"],
                             "vi": item["vi"],
                             "tone": item["tone"],
                         }
                     )
+                    if stamps is not None:
+                        stamps.setdefault("s1_srv", llm.now_ms())
+                    self.shown.append((time.time(), set(_words(item["en"]))))
+                    count += 1
+                    db.add_suggestion(
+                        self.sid, turn_id, batch, item["index"], item["en"], item["vi"],
+                        item["tone"], first_ms,
+                    )  # fmt: skip
         except asyncio.CancelledError:
             await self.send({"type": "suggestions_done", "batch": batch, "cancelled": True})
             raise
