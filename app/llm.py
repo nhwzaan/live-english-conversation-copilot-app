@@ -352,10 +352,27 @@ async def _groq_deltas(ctx: LiveContext, prompt: str) -> AsyncIterator[str]:
                 yield text
 
 
+FIRST_CHUNK_TIMEOUT_S = 15.0  # free-tier first tokens can legitimately take 5-7 s
+STALL_TIMEOUT_S = 6.0  # silence mid-stream = treat the provider as failed, don't hang
+
+
+class ProviderStalled(Exception):
+    pass
+
+
 async def _lines(deltas: AsyncIterator[str], name: str, st: dict[str, Any]):
-    """Provider-agnostic: split a text stream into lines and yield each parsed line."""
+    """Provider-agnostic: split a text stream into lines and yield each parsed line.
+    A provider that goes silent raises ProviderStalled instead of hanging the turn."""
     buf = ""
-    async for delta in deltas:
+    it = aiter(deltas)
+    while True:
+        timeout = STALL_TIMEOUT_S if f"d_{name}" in st else FIRST_CHUNK_TIMEOUT_S
+        try:
+            delta = await asyncio.wait_for(anext(it), timeout)
+        except StopAsyncIteration:
+            break
+        except TimeoutError as e:
+            raise ProviderStalled(f"{name}: no output for {timeout:.0f}s") from e
         st.setdefault(f"d_{name}", now_ms())  # first token from this provider
         buf += delta
         while "\n" in buf:
@@ -401,6 +418,7 @@ async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
     deadline = time.monotonic() + settings.hedge_ms / 1000
     winner: str | None = None
     failed: dict[str, BaseException] = {}
+    held_kind: dict[str, dict[str, Any]] = {}
     try:
         while True:
             timeout = None
@@ -428,11 +446,18 @@ async def _race(ctx: LiveContext, prompt: str, st: dict[str, Any]):
                     raise failed.get("gemini") or failed[name]
                 continue
             if winner is None:
+                if item["type"] == "kind":
+                    # K is a ~2-token header, not an answer: a provider can emit it and then
+                    # stall, so it doesn't decide the race. Held until this provider wins.
+                    held_kind[name] = item
+                    continue
                 winner = name
                 st["prov"], st["d"] = name, st.get(f"d_{name}")
                 for other, task in tasks.items():
                     if other != name:
                         task.cancel()
+                if name in held_kind:
+                    yield name, held_kind[name]
             yield name, item
     finally:
         for task in tasks.values():

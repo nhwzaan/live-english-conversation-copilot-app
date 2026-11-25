@@ -19,6 +19,13 @@ log = logging.getLogger("copilot")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.conn()
+    # Build the HTTP clients now: creating them (SSL context setup) blocks for ~1 s on
+    # Windows, which must not happen inside a live session's event loop.
+    if settings.llm_configured:
+        llm.client()
+    if settings.groq_configured:
+        llm.groq_client()
+        log.info("Groq hedge on: %s after %d ms", settings.groq_model, settings.hedge_ms)
     if settings.llm_configured:
         log.info("Using Gemini model %s", settings.gemini_model)
     else:
