@@ -1,0 +1,84 @@
+"""FastAPI app: static SPA, history REST API, and the live /ws endpoint."""
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import db, llm
+from .config import settings
+from .profile import load_profile
+from .session import LiveSession
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("copilot")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.conn()
+    if not settings.speech_configured:
+        log.warning("Azure Speech not configured (.env AZURE_SPEECH_KEY/REGION)")
+    if not settings.openai_configured:
+        log.warning("Azure OpenAI not configured (.env AZURE_OPENAI_*)")
+    yield
+
+
+app = FastAPI(title="Live English Copilot", lifespan=lifespan)
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(settings.static_dir / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {
+        "ok": True,
+        "speech_configured": settings.speech_configured,
+        "openai_configured": settings.openai_configured,
+    }
+
+
+@app.get("/api/sessions")
+def sessions() -> list[dict]:
+    return db.list_sessions()
+
+
+@app.get("/api/sessions/{sid}")
+def session_detail(sid: str) -> dict:
+    s = db.get_session(sid)
+    if not s:
+        raise HTTPException(404, "Session not found")
+    return s
+
+
+@app.post("/api/sessions/{sid}/summary")
+async def session_summary(sid: str, refresh: bool = False) -> dict:
+    s = db.get_session(sid)
+    if not s:
+        raise HTTPException(404, "Session not found")
+    if s["summary"] and not refresh:
+        return s["summary"]
+    if not settings.openai_configured:
+        raise HTTPException(503, "Azure OpenAI is not configured")
+    if not any(t["text_en"].strip() for t in s["turns"]):
+        raise HTTPException(400, "Session has no transcript yet")
+    try:
+        summary = await llm.summarize_session(load_profile(), s)
+    except Exception as e:
+        log.exception("Summary failed")
+        raise HTTPException(502, f"Summary failed: {e}") from e
+    db.save_summary(sid, summary)
+    return summary
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket) -> None:
+    await LiveSession(ws).run()
+
+
+app.mount("/static", StaticFiles(directory=settings.static_dir), name="static")
