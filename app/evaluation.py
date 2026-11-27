@@ -136,6 +136,10 @@ already 4), naming rubric features.
 - next_steps: 2-3 concrete, practicable actions for the next session (e.g. "use 'which \
 is why' / 'even though' at least twice", "practise 'I've + past participle' for recent \
 results: 'I've fixed it' not 'I have fixed it yesterday'").
+- This is SPEAKING: all advice must be about natural spoken English. Suggest spoken \
+discourse markers ("actually", "the thing is", "that said", "which is why", "on top of \
+that", "even though", "to be honest"), never written/essay connectors ("furthermore", \
+"moreover", "consequently", "nevertheless", "in conclusion").
 - Write feedback in English; add a one-sentence Vietnamese summary in summary_vi.
 
 Return JSON only:
