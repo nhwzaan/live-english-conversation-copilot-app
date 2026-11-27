@@ -147,12 +147,44 @@ only, exactly as before. Lower `HEDGE_MS` gives faster fallback but uses more Gr
 To measure how often the hedge fires and who wins, with real calls:
 `python scripts/bench_latency.py --spec --hedge-report --rounds 2`
 
+## Speaking evaluation (rubric, target level 4-5)
+
+1. Paste your rubric's exact level descriptors into `evaluation/rubric.md`, replacing each
+   `<!-- PASTE ... -->` line. Keep the headings. Until you do, the evaluation scores against
+   the summary level-4 markers only and shows a warning saying so.
+2. After a session, open it under **History** and click **Evaluate this session**. Gemini
+   scores **your** turns (the lines marked *Me*) on Fluency, Vocabulary and Grammar. Each
+   criterion gets a score from 1 to 5, 2-3 quotes from your own words as evidence, what
+   separates you from level 4-5, and 2-3 things to do next session. Scores are stored per
+   session, and a per-criterion trend of the last 10 evaluated sessions is shown below them.
+   - **Fluency is a text proxy.** It's based on fillers, repetition, self-corrections,
+     variety of connectives and turn length, all from the transcript. It can't hear pace or
+     pauses, and Web Speech already removes most "um/uh".
+   - **Evidence quotes are checked.** Any quote that isn't word for word from your turns is
+     dropped and counted, never shown as evidence.
+   - **Fix speaker labels before evaluating.** Only turns marked *Me* are scored, so check
+     the Them/Me chips first.
+3. **Pronunciation (opt-in).** Turn on **🎙 Clips** before pressing Start. The app records
+   a short clip of each utterance next to Web Speech and keeps only the clips of your own
+   turns. Clips stay in this browser tab's memory and are never saved to disk; reloading the
+   page loses them, so evaluate from the same tab. Up to 10 clips are converted to WAV and
+   sent to Gemini as audio. The audio model isn't told what you said: it transcribes the
+   clips itself, and the score is shown only if its transcript matches what Web Speech heard
+   for at least half of the clips. Otherwise the score is withheld, with the reason shown.
+   This uses extra free-tier quota. Some browsers, especially Chrome on Android, won't let
+   speech recognition and a recorder share the mic. If recording fails or comes back empty,
+   the toggle turns itself off, says why, and live help keeps working.
+
+Optional: `GEMINI_EVAL_MODEL` sets a different (for example stronger) model for evaluations
+only.
+
 ## Privacy
 
 - **Speech recognition:** the app itself never uploads audio, but Chrome's Web Speech API
   normally sends mic audio to Google's speech service (Edge sends it to Microsoft). If on-device
   recognition is available in your Chrome (language pack installed), the app uses it and the
   footer shows "STT on-device". Otherwise it shows "STT via browser speech service".
+- **Pronunciation clips** (only if you turn them on) are short recordings of your own voice, kept in the browser tab's memory and sent to Gemini only when you click Evaluate.
 - **Gemini:** each utterance from the other person, plus recent transcript context and your
   profile, is sent to the Gemini API (and, if `GROQ_API_KEY` is set, possibly to Groq). On the **free tier, Google may use this content to
   improve its products.** Don't use the app on calls that contain customer or other
