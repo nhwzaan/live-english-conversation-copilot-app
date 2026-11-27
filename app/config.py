@@ -42,9 +42,16 @@ class Settings:
     def llm_configured(self) -> bool:
         return bool(self.gemini_key)
 
+    # Optional separate model for the post-session rubric evaluation (default: GEMINI_MODEL).
+    gemini_eval_model: str = os.getenv("GEMINI_EVAL_MODEL", "")
+
     @property
     def groq_configured(self) -> bool:
         return bool(self.groq_key)
+
+    @property
+    def eval_model(self) -> str:
+        return self.gemini_eval_model or self.gemini_model
 
 
 settings = Settings()

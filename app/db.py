@@ -39,6 +39,17 @@ CREATE TABLE IF NOT EXISTS suggestions (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS suggestions_turn ON suggestions(turn_id);
+CREATE TABLE IF NOT EXISTS evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    created_at REAL NOT NULL,
+    fluency INTEGER,
+    vocabulary INTEGER,
+    grammar INTEGER,
+    pronunciation INTEGER,
+    result_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evaluations_session ON evaluations(session_id, id);
 """
 
 _lock = threading.Lock()
@@ -173,3 +184,46 @@ def add_suggestion(
         (sid, turn_id, batch_id, idx, en, vi, tone, first_ms, time.time()),
     )
     return int(cur.lastrowid)
+
+
+# --- rubric evaluations -------------------------------------------------------
+
+CRITERIA = ("fluency", "vocabulary", "grammar", "pronunciation")
+
+
+def save_evaluation(sid: str, result: dict[str, Any]) -> None:
+    scores = [(result.get(c) or {}).get("score") for c in CRITERIA]
+    _exec(
+        "INSERT INTO evaluations (session_id, created_at, fluency, vocabulary, grammar, "
+        "pronunciation, result_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (sid, time.time(), *scores, json.dumps(result, ensure_ascii=False)),
+    )
+
+
+def latest_evaluation(sid: str) -> dict[str, Any] | None:
+    rows = _rows(
+        "SELECT result_json, created_at FROM evaluations WHERE session_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (sid,),
+    )
+    if not rows:
+        return None
+    result = json.loads(rows[0]["result_json"])
+    result["created_at"] = rows[0]["created_at"]
+    return result
+
+
+def evaluation_trend(limit: int = 10) -> list[dict[str, Any]]:
+    """Latest evaluation of each of the last `limit` evaluated sessions, oldest first."""
+    rows = _rows(
+        """
+        SELECT e.session_id, s.started_at, e.fluency, e.vocabulary, e.grammar, e.pronunciation
+        FROM evaluations e
+        JOIN (SELECT session_id, MAX(id) AS mid FROM evaluations GROUP BY session_id) m
+          ON e.id = m.mid
+        JOIN sessions s ON s.id = e.session_id
+        ORDER BY s.started_at DESC LIMIT ?
+        """,
+        (limit,),
+    )
+    return list(reversed(rows))
