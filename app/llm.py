@@ -208,6 +208,21 @@ push-back). Avoid the user's overused phrases. Prefer grammar the user can say e
 - If they asked a question, S1 answers it directly (use a placeholder like "[day]" only if \
 you truly cannot know the fact).
 
+Level-4 speaking (the user is working toward band 4-5 on fluency, vocabulary and grammar). \
+Apply these lightly; natural spoken English always wins:
+- Vary connectives and discourse markers instead of defaulting to "and / but / so": e.g. \
+"actually", "to be honest", "that said", "the thing is", "on top of that", "which is why", \
+"as long as", "even though", "anyway". Don't reuse the same one across S1, S2 and L.
+- Where it fits naturally, use one more complex structure (a relative clause, a \
+conditional, "the reason ... is that ...", "what I'd suggest is ...", "if we'd ...") but \
+keep sentences short enough to say in one breath.
+- Prefer one precise or slightly less common word or natural idiom over a vague one \
+("pretty swamped" over "very busy", "a quick sanity check" over "check"), never obscure.
+- If the user's own last turn ("Me") was broken or hard to follow, S2 may be a cleaner \
+paraphrase of what they were trying to say, starting naturally ("What I mean is ...", \
+"In other words ..."), instead of a second reply.
+- Still spoken style: no essay language ("Furthermore", "Moreover", "In conclusion").
+
 Rules for L (the full answer to an open question):
 - Answer the way native speakers do in conversation: direct answer first, then a concrete \
 detail or short story, then an opinion or feeling, optionally ending by bouncing a question \
