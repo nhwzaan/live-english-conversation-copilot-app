@@ -27,7 +27,8 @@ class Settings:
     turn_gap_ms: int = _int("TURN_GAP_MS", 1500)
     # Fire the LLM speculatively once the interim transcript is stable this long (0 = off).
     speculative_ms: int = _int("SPECULATIVE_MS", 300)
-    db_path: Path = ROOT / "data" / "sessions.db"
+    # COPILOT_DB lets tests/benchmarks use a throwaway database instead of your history.
+    db_path: Path = Path(os.getenv("COPILOT_DB") or ROOT / "data" / "sessions.db")
     profile_path: Path = ROOT / "profile.json"
     profile_example_path: Path = ROOT / "profile.example.json"
     static_dir: Path = ROOT / "static"

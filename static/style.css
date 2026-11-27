@@ -211,3 +211,36 @@ mark.fill {
 .hist-sugg { margin: 4px 0 0 12px; font-size: 0.9rem; color: var(--muted); }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .error { color: var(--err); }
+
+/* ---------- rubric evaluation ---------- */
+.small-btn { min-height: 40px; padding: 6px 12px; font-size: 0.85rem; }
+.btn.ghost#pron-toggle[aria-pressed="true"] { background: color-mix(in srgb, var(--warn) 22%, var(--surface)); border-color: var(--warn); }
+.warn { color: var(--warn); }
+.eval-body { display: grid; gap: 12px; margin-top: 10px; }
+.eval-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.crit { background: var(--surface-2); border-radius: 12px; padding: 12px 14px; display: grid; gap: 6px; align-content: start; }
+.crit-head { display: flex; justify-content: space-between; align-items: center; }
+.crit .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-top: 4px; }
+.crit p, .crit ol, .crit ul { margin: 0; }
+.crit ol, .crit ul { padding-left: 20px; }
+.crit blockquote { margin: 0; padding: 4px 10px; border-left: 3px solid var(--border); font-style: italic; }
+.score { font-weight: 800; font-size: 1.25rem; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); }
+.score[data-band="target"] { border-color: var(--ok); }
+.score[data-band="below"] { border-color: var(--warn); }
+table.mini { border-collapse: collapse; width: 100%; margin-top: 6px; }
+table.mini th, table.mini td { border-bottom: 1px solid var(--border); padding: 4px 6px; text-align: left; vertical-align: top; }
+.trend { margin-top: 14px; }
+.trend-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+figure.spark { margin: 0; background: var(--surface-2); border-radius: 12px; padding: 8px 10px; }
+figure.spark figcaption { font-size: 0.85rem; font-weight: 600; margin-bottom: 2px; }
+figure.spark svg { width: 100%; height: auto; display: block; overflow: visible; }
+.spark .band { fill: color-mix(in srgb, var(--ok) 12%, transparent); }
+.spark .grid { stroke: var(--border); stroke-width: 1; }
+.spark .grid.target { stroke: color-mix(in srgb, var(--ok) 55%, var(--border)); stroke-dasharray: 3 3; }
+.spark .axis { fill: var(--muted); font-size: 9px; }
+.spark .value { fill: var(--text); font-size: 11px; font-weight: 700; }
+.spark .line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.spark .dot { fill: var(--accent); stroke: var(--surface-2); stroke-width: 2; }
+.spark .pt.current .dot { r: 5; }
+.spark .hit { fill: transparent; }
+.spark .pt:hover .dot { r: 6; }

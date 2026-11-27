@@ -53,9 +53,12 @@
     <footer class="controls">
       <button id="me-toggle" class="btn ghost" aria-pressed="false"
               title="Force everything heard to count as your own speech">I'm speaking</button>
+      <button id="pron-toggle" class="btn ghost small-btn" aria-pressed="false"
+              title="Record short clips of YOUR turns (memory only) for the pronunciation score. Uses extra free-tier quota at evaluation time.">🎙 Clips</button>
       <div class="activity" aria-live="polite">
         <span id="hearing" class="hearing" data-on="false"></span>
         <span id="stt-mode" class="muted small"></span>
+        <span id="pron-status" class="muted small"></span>
       </div>
       <button id="start-btn" class="btn primary big">Start</button>
     </footer>

@@ -1,3 +1,5 @@
+import { renderEvaluationBlock } from "./evaluation.js";
+
 // History list + post-session review (transcript, shown suggestions, LLM summary).
 const el = (tag, cls, text) => {
   const e = document.createElement(tag);
@@ -90,6 +92,9 @@ async function renderSession(root, sid) {
       btn.disabled = false;
     }
   };
+
+  // Rubric evaluation block (scores, evidence, trend)
+  root.append(await renderEvaluationBlock(sid, s));
 
   // Transcript block
   const tBlock = el("div", "block");

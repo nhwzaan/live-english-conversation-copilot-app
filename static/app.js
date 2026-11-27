@@ -1,6 +1,7 @@
 // Live English Copilot — live view (browser STT -> WebSocket -> transcript + suggestions) and router.
 import { renderHistory } from "./history.js";
 import { createSTT, sttSupported } from "./stt.js";
+import * as clips from "./clips.js";
 
 const $ = (sel) => document.querySelector(sel);
 const el = (tag, cls, text) => {
@@ -134,6 +135,7 @@ function handle(m) {
     }
     case "turn":
       renderTurn(m);
+      clips.onTurn(m.uid, m.turn_id, m.speaker, S.sessionId);
       break;
     case "translation":
       renderTranslation(m.turn_id, m.vi, m.partial);
@@ -141,6 +143,7 @@ function handle(m) {
       break;
     case "speaker_set":
       setTurnSpeaker(m.turn_id, m.speaker);
+      clips.onSpeakerSet(m.turn_id, m.speaker);
       break;
     case "suggestions_start":
       startBatch(m);
@@ -286,6 +289,7 @@ function renderTurn(m) {
       chip.onclick = () => {
         const next = node.dataset.speaker === "me" ? "them" : "me";
         setTurnSpeaker(m.turn_id, next);
+        clips.onSpeakerSet(m.turn_id, next);
         send({ type: "set_speaker", turn_id: m.turn_id, speaker: next });
       };
       meta.append(chip);
@@ -422,6 +426,7 @@ function makeSTT() {
         S.curUid = newUid();
         S.lastDraft = "";
       }
+      clips.onSpeechStart();
       renderPartial(text);
       scheduleDraft(text, tStart, tLastWord);
     },
@@ -434,6 +439,7 @@ function makeSTT() {
       t.a = tLastWord;
       t.b = tFinal;
       sendUtterance({ type: "utterance", uid, text, t_start: tStart, t_end: tEnd });
+      clips.onUtteranceFinal(S.sessionId, uid, text);
       maybeReportTiming(uid); // speculation may already have produced the suggestion
     },
     onState: (state, detail) => {
@@ -442,11 +448,21 @@ function makeSTT() {
           detail === "on-device" ? "STT on-device" : "STT via browser speech service";
         return;
       }
-      if (state === "speech") $("#hearing").dataset.on = "true";
+      if (state === "speech") {
+        $("#hearing").dataset.on = "true";
+        clips.onSpeechStart();
+      }
       if (state === "silence" || state === "stopped" || state === "restarting") {
         $("#hearing").dataset.on = "false";
       }
       if (state === "fatal") {
+        if (clips.clipsActive() && /microphone|audio/i.test(detail || "")) {
+          // Likely the second mic consumer: drop pronunciation capture, keep live help.
+          clips.stopClips();
+          pronUnavailable("speech recognition lost the microphone while clips were recording");
+          S.stt?.start();
+          return;
+        }
         showNotice(detail);
         stop();
         return;
@@ -518,6 +534,7 @@ async function start() {
   btn.classList.add("recording");
   connect();
   keepAwake(true);
+  if (S.pronOn) await clips.startClips(pronUnavailable);
   S.stt = makeSTT();
   await S.stt.start();
 }
@@ -526,6 +543,7 @@ function stop() {
   if (!S.running) return;
   S.stt?.stop(); // flushes any half-finished utterance first
   S.stt = null;
+  clips.stopClips(); // releases the second mic stream; recorded clips stay in memory
   S.running = false;
   clearTimeout(S.reconnectTimer);
   clearInterval(S.pingTimer);
@@ -556,6 +574,32 @@ $("#me-toggle").onclick = (e) => {
   e.currentTarget.setAttribute("aria-pressed", String(S.forceMe));
   send({ type: "force_speaker", speaker: S.forceMe ? "me" : null });
 };
+
+// Pronunciation clips (opt-in, default off): records the user's own turns, memory only.
+function setPronToggle(on) {
+  S.pronOn = on;
+  $("#pron-toggle").setAttribute("aria-pressed", String(on));
+}
+
+function pronUnavailable(reason) {
+  setPronToggle(false);
+  $("#pron-status").textContent = "Pronunciation clips off";
+  showNotice(`Pronunciation capture turned off: ${reason}. Live help keeps working.`);
+}
+
+$("#pron-toggle").onclick = async () => {
+  const on = !S.pronOn;
+  setPronToggle(on);
+  $("#pron-status").textContent = on ? "Clips on: your turns are kept in memory only" : "";
+  if (S.running) {
+    if (on) await clips.startClips(pronUnavailable);
+    else clips.stopClips();
+  }
+};
+if (!clips.clipsSupported()) {
+  $("#pron-toggle").disabled = true;
+  $("#pron-toggle").title = "This browser can't record audio (no MediaRecorder)";
+}
 
 if (!sttSupported("webspeech")) {
   $("#unsupported").hidden = false;
