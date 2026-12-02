@@ -36,6 +36,8 @@ class Settings:
     # Optional hedged fallback (Groq, OpenAI-compatible). Unset key = Gemini only.
     groq_key: str = os.getenv("GROQ_API_KEY", "")
     groq_model: str = os.getenv("GROQ_MODEL", "") or "openai/gpt-oss-20b"
+    # System-audio transcription (primary when GROQ_API_KEY is set; Gemini is the fallback).
+    groq_whisper_model: str = os.getenv("GROQ_WHISPER_MODEL", "") or "whisper-large-v3-turbo"
     # Fire Groq too if Gemini has produced no first line this long after the request.
     hedge_ms: int = _int("HEDGE_MS", 1200)
 

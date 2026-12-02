@@ -564,9 +564,98 @@ def _tx_config() -> types.GenerateContentConfig:
 
 
 async def transcribe_segment(wav: bytes, st: dict[str, Any]) -> tuple[str, str]:
-    """Transcribe + translate one system-audio segment (16 kHz mono WAV) with Gemini.
-    Stamps: tx_req (request sent), tx_d (first token), tx_en / tx_vi (each line parsed).
+    """Transcribe one system-audio segment (16 kHz mono WAV).
+
+    Primary: Groq Whisper (fast, made for chunked audio); it only transcribes, so vi is ""
+    and the Vietnamese comes from the suggestion call's T line. Fallback: the Gemini E/T call
+    when Groq errors or GROQ_API_KEY is unset. A Whisper "no speech" verdict is final (not
+    re-asked to Gemini). Sets st["tx"] to the transcriber that served the segment.
     Returns (english, vietnamese); ("", "") when there is no speech."""
+    if settings.groq_configured:
+        try:
+            en = await _transcribe_whisper(wav, st)
+            st["tx"] = "groq-whisper"
+            return en, ""
+        except Exception as e:  # noqa: BLE001 - any Groq failure -> Gemini
+            reason = type(e).__name__
+            if code := getattr(e, "status_code", None):
+                reason += f" {code}"
+            log.warning("Whisper failed (%s), falling back to Gemini: %s", reason, str(e)[:200])
+            st["tx"] = f"gemini(fallback: {reason})"
+            for k in ("tx_req", "tx_d", "tx_en", "tx_vi"):
+                st.pop(k, None)
+    else:
+        st["tx"] = "gemini(no GROQ_API_KEY)"
+    return await _transcribe_gemini(wav, st)
+
+
+# Whisper hallucinates on silence, music and noise; these are its well-known inventions.
+_WHISPER_PHANTOMS = {
+    "thank you", "thank you so much", "thanks for watching", "thank you for watching",
+    "thanks for watching and see you next time", "please subscribe", "subscribe",
+    "you", "bye", "bye bye", "okay", "so", "the end", "music",
+    "subtitles by the amara org community", "transcription by castingwords",
+}  # fmt: skip
+NO_SPEECH_PROB_MAX = 0.6  # Whisper's own no-speech threshold...
+AVG_LOGPROB_MIN = -1.0  # ...applied together with low confidence, as in openai/whisper
+COMPRESSION_RATIO_MAX = 2.4  # higher = repetitive loop ("you you you ...")
+FALLBACK_TEMPERATURE_MIN = 0.2  # Whisper re-decoded at higher temperature = unreliable
+
+
+def _whisper_keep(seg: dict[str, Any], text: str) -> tuple[bool, str]:
+    """Garbage/no-speech guard for one Whisper segment. Returns (keep, reason)."""
+    nsp = float(seg.get("no_speech_prob") or 0)
+    lp = float(seg.get("avg_logprob") or 0)
+    cr = float(seg.get("compression_ratio") or 0)
+    temp = float(seg.get("temperature") or 0)
+    if temp >= FALLBACK_TEMPERATURE_MIN:
+        # Measured on Groq: every transcript Whisper invented for non-speech audio ("WOOOOO",
+        # "I'll see you next time.") came from its temperature fallback, i.e. the greedy
+        # decode at 0.0 failed Whisper's own quality checks. Clean speech decodes at 0.0.
+        return False, f"temperature fallback {temp:.1f} (low-confidence decode)"
+    if nsp > NO_SPEECH_PROB_MAX and lp < AVG_LOGPROB_MIN:
+        return False, f"no_speech_prob {nsp:.2f} & avg_logprob {lp:.2f}"
+    if cr > COMPRESSION_RATIO_MAX:
+        return False, f"compression_ratio {cr:.2f} (repetition)"
+    norm = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    # Groq returns no_speech_prob 0.0 even for pure noise (measured), so confidence alone
+    # decides: a clearly spoken "Thank you." has avg_logprob well above -0.5.
+    if norm in _WHISPER_PHANTOMS and (nsp > 0.2 or lp < -0.5):
+        return False, f"phantom phrase {text.strip()!r} (no_speech_prob {nsp:.2f})"
+    if not re.search(r"[A-Za-z]", text):
+        return False, "no letters"
+    return True, ""
+
+
+async def _transcribe_whisper(wav: bytes, st: dict[str, Any]) -> str:
+    st["tx_req"] = now_ms()
+    resp = await groq_client().audio.transcriptions.create(
+        file=("segment.wav", wav, "audio/wav"),
+        model=settings.groq_whisper_model,
+        language="en",
+        temperature=0.0,
+        response_format="verbose_json",
+    )
+    st["tx_d"] = st["tx_en"] = now_ms()  # not streamed: first token = done
+    data = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
+    segments = data.get("segments") or []
+    kept, dropped = [], []
+    for seg in segments:
+        text = str(seg.get("text") or "").strip()
+        ok, why = _whisper_keep(seg, text)
+        (kept if ok else dropped).append(text if ok else f"{text!r}: {why}")
+    if not segments and data.get("text"):  # no segment detail returned: only basic checks
+        text = str(data["text"]).strip()
+        ok, why = _whisper_keep({}, text)
+        (kept if ok else dropped).append(text if ok else f"{text!r}: {why}")
+    if dropped:
+        st["tx_dropped"] = dropped
+    return " ".join(kept).strip()
+
+
+async def _transcribe_gemini(wav: bytes, st: dict[str, Any]) -> tuple[str, str]:
+    """Transcribe + translate with Gemini (E:/T: lines). Stamps: tx_req (request sent),
+    tx_d (first token), tx_en / tx_vi (each line parsed)."""
     st["tx_req"] = now_ms()
     contents = [
         types.Part.from_bytes(data=wav, mime_type="audio/wav"),

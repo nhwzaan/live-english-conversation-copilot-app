@@ -521,9 +521,12 @@ class LiveSession:
         en, vi = await llm.transcribe_segment(seg["wav"], st)
         await self.send({"type": "sys_status", "pending": self.sys_queue.qsize()})
         if not en:
+            done = st.get("tx_vi") or st.get("tx_en") or llm.now_ms()
+            why = "; ".join(st.get("tx_dropped") or []) or "empty transcript"
             log.info(
-                "SYSAUDIO %s no speech in %.1fs segment (dropped) | recv->transcribed %.0fms",
-                uid[:8], st["audio_s"], st["tx_vi"] - st["recv"],
+                "SYSAUDIO %s no speech in %.1fs segment (dropped) | tx=%s | recv->transcribed "
+                "%.0fms | %s",
+                uid[:8], st["audio_s"], st.get("tx", "-"), done - st["recv"], why,
             )  # fmt: skip
             return
         st["text"] = en
@@ -589,10 +592,13 @@ class LiveSession:
 
         text = st["text"] if len(st["text"]) <= 40 else st["text"][:37] + "..."
         total = f"{st['s1_srv'] - a:.0f}ms" if st.get("s1_srv") else "-"
+        # Whisper only transcribes: the Vietnamese then comes from the suggestion call.
+        t_key = "tx_vi" if st.get("tx_vi") else "tr_srv"
         log.info(
             f"SYSAUDIO {uid[:8]} {chr(34) + text + chr(34):<42} | audio {st['audio_s']}s | "
+            f"tx={st.get('tx', '-')} | "
             f"a seg_end {rel('a')} | recv {rel('recv')} | tx_req {rel('tx_req')} | "
-            f"tx_1st_token {rel('tx_d')} | E {rel('tx_en')} | T {rel('tx_vi')} | "
+            f"tx_1st_token {rel('tx_d')} | E {rel('tx_en')} | T {rel(t_key)} | "
             f"c llm_req {rel('c')} | d 1st_token {rel('d')} | 1st_sugg(srv) {rel('s1_srv')} | "
             f"total seg_end->sugg {total} prov={st.get('prov', '-')} "
             f"{'incomplete(no suggestions yet)' if st.get('incomplete') else ''}".rstrip()

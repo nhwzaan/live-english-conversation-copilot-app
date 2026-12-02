@@ -125,8 +125,18 @@ headphones, and your pronunciation clips and evaluation only ever contain your o
    includes its audio.
 4. The app stops the video right away, so nothing from your screen is recorded, rendered or
    sent. Only the audio is used: it's cut into short segments at pauses (at most about 7s
-   each) and sent to Gemini to be transcribed and translated. Segments aren't stored after
-   transcription.
+   each) and transcribed. Segments aren't stored after transcription.
+   - **Transcriber:** Groq Whisper (`GROQ_WHISPER_MODEL`, default `whisper-large-v3-turbo`)
+     when `GROQ_API_KEY` is set. If Groq returns an error, or no key is set, Gemini
+     transcribes instead. On the Whisper path, the Vietnamese translation comes from the
+     usual suggestion call.
+   - **No-speech guard:** Whisper tends to invent text for music or noise (for example
+     "That's the end.", "Thank you."). A segment is dropped when Whisper returns nothing
+     usable: empty or punctuation-only text, a repetitive loop, a known filler phrase decoded
+     with low confidence, or a decode that needed Whisper's temperature fallback. That last
+     one caught every invented transcript in testing. Very noisy real speech can be dropped
+     too; the log line says why.
+   - Each `SYSAUDIO` log line shows which transcriber handled the segment (`tx=...`).
 5. Your own voice still comes from the mic through Web Speech.
 6. To stop, press Stop, or click Chrome's **Stop sharing**. If sharing stops while a session
    is running, the app switches back to Mic mode and shows a notice.
