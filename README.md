@@ -100,6 +100,46 @@ Notes:
 
 Data lives in `data/sessions.db` (gitignored). Delete the file to clear history.
 
+## Input modes: Mic vs System audio (Teams desktop)
+
+| | **Mic** (default) | **System audio** |
+|---|---|---|
+| What it hears | One mic hears both people (in person, or Teams played through speakers) | Teams audio is captured from Windows directly; your mic hears only you |
+| Who said what | Guessed (silence gaps, matches with suggestions, Them/Me chips) | By source: system audio = Them, mic = Me |
+| Latency | Fastest: live partial text, suggestions about 1.3-2.5 s after they stop | Higher: about 2-4 s, because their speech is transcribed by Gemini per segment |
+| Headphones | No (the mic must hear the speakers) | Yes, recommended |
+| Works on | Chrome/Edge desktop and Android | Chrome/Edge on desktop only |
+
+Use **Mic** for in-person conversations, on your phone, or when you want the lowest latency.
+Use **System audio** for Teams calls on your laptop. Speaker labels are exact, you can wear
+headphones, and your pronunciation clips and evaluation only ever contain your own voice.
+
+### Setting up System audio with the Teams desktop app
+
+1. Run the copilot in **Chrome or Edge on the same Windows laptop** as Teams
+   (`python run.py`, then open <http://localhost:8000>).
+2. Choose **System audio** in the switcher above Start. The app remembers your choice.
+3. Press **Start**. Chrome asks what to share: pick **Entire screen**, select your screen,
+   tick **Also share system audio** at the bottom, and press **Share**. Sharing a window or
+   tab doesn't work, because Teams desktop is a separate app and only "Entire screen"
+   includes its audio.
+4. The app stops the video right away, so nothing from your screen is recorded, rendered or
+   sent. Only the audio is used: it's cut into short segments at pauses (at most about 7s
+   each) and sent to Gemini to be transcribed and translated. Segments aren't stored after
+   transcription.
+5. Your own voice still comes from the mic through Web Speech.
+6. To stop, press Stop, or click Chrome's **Stop sharing**. If sharing stops while a session
+   is running, the app switches back to Mic mode and shows a notice.
+
+**Wear headphones in System audio mode.** Without them, the call audio from your speakers
+also reaches your mic and would be transcribed twice. The app detects this when the same
+words show up on both channels. It marks the mic copy as *Echo (Teams via mic)*, keeps it
+out of the summary and your evaluation, and shows "wear headphones or switch to Mic mode".
+
+Notes: Chrome on Windows labels the checkbox "Also share system audio". If it's missing, update
+Chrome or use Edge. The system audio includes everything the laptop plays (notifications,
+music too). Silence, music and noise are filtered out, but mute other sounds during calls.
+
 ## Latency
 
 Every utterance logs one line on the server, and the status bar shows the total

@@ -521,7 +521,10 @@ class LiveSession:
         en, vi = await llm.transcribe_segment(seg["wav"], st)
         await self.send({"type": "sys_status", "pending": self.sys_queue.qsize()})
         if not en:
-            log.info("SYSAUDIO %s no speech in %.1fs segment (dropped)", uid[:8], st["audio_s"])
+            log.info(
+                "SYSAUDIO %s no speech in %.1fs segment (dropped) | recv->transcribed %.0fms",
+                uid[:8], st["audio_s"], st["tx_vi"] - st["recv"],
+            )  # fmt: skip
             return
         st["text"] = en
         self.timings[uid] = st
