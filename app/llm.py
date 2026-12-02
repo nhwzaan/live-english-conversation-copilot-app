@@ -537,6 +537,76 @@ async def stream_reply_help(
                 break  # all we need; closing the source cancels the provider stream
 
 
+# --------------------------------------------------------------------------- system audio
+
+TRANSCRIBE_SYSTEM = """You transcribe ONE short audio segment from the other person in a \
+live English work call (e.g. Teams). Output EXACTLY these two lines and nothing else:
+E: <exact English transcript of what is said>
+T: <natural Vietnamese translation of it>
+
+Rules:
+- Transcribe only words actually spoken in this segment. Never guess, complete or invent \
+words; if the segment starts or ends mid-word, leave that word out.
+- Ignore music, notification sounds, keyboard and background noise. If there is no \
+intelligible human speech, output "E:" and "T:" with nothing after them.
+- Drop pure fillers (um, uh); keep everything else as said, including false starts.
+- Use normal punctuation and capitalization."""
+
+_E_LINE = re.compile(r"^\W*E\W*:\s*(.*)$", re.I)
+_TX_CONFIG: types.GenerateContentConfig | None = None
+
+
+def _tx_config() -> types.GenerateContentConfig:
+    global _TX_CONFIG
+    if _TX_CONFIG is None or _TX_CONFIG.thinking_config != _thinking_config("off"):
+        _TX_CONFIG = _config(TRANSCRIBE_SYSTEM, "off", temperature=0.0, max_output_tokens=400)
+    return _TX_CONFIG
+
+
+async def transcribe_segment(wav: bytes, st: dict[str, Any]) -> tuple[str, str]:
+    """Transcribe + translate one system-audio segment (16 kHz mono WAV) with Gemini.
+    Stamps: tx_req (request sent), tx_d (first token), tx_en / tx_vi (each line parsed).
+    Returns (english, vietnamese); ("", "") when there is no speech."""
+    st["tx_req"] = now_ms()
+    contents = [
+        types.Part.from_bytes(data=wav, mime_type="audio/wav"),
+        "Transcribe and translate this segment.",
+    ]
+
+    async def open_stream() -> tuple[AsyncIterator[Any], Any]:
+        it = aiter(
+            await client().aio.models.generate_content_stream(
+                model=settings.gemini_model, contents=contents, config=_tx_config()
+            )
+        )
+        try:
+            first = await anext(it)
+        except StopAsyncIteration:
+            first = None
+        return it, first
+
+    stream, first = await _with_retries(open_stream, None, attempts=2)
+    text = ""
+    if first is not None and first.text:
+        st.setdefault("tx_d", now_ms())
+        text += first.text
+    async for chunk in stream:
+        if chunk.text:
+            st.setdefault("tx_d", now_ms())
+            text += chunk.text
+            if "tx_en" not in st and "\n" in text:
+                st["tx_en"] = now_ms()
+    en = vi = ""
+    for line in text.splitlines():
+        if m := _E_LINE.match(line.strip()):
+            en = _unquote(m.group(1))
+        elif (p := parse_line(line)) and p["type"] == "translation":
+            vi = p["vi"]
+    st.setdefault("tx_en", now_ms())
+    st["tx_vi"] = now_ms()
+    return en, vi
+
+
 # --------------------------------------------------------------------------- summary
 
 SUMMARY_SYSTEM = """You are an English coach for a Vietnamese speaker. You get the transcript of \
@@ -566,8 +636,8 @@ that has real content (max 10)."""
 async def summarize_session(profile: dict[str, Any], session: dict[str, Any]) -> dict[str, Any]:
     lines = []
     for t in session["turns"]:
-        if not t["text_en"].strip():
-            continue
+        if not t["text_en"].strip() or t["speaker"] == "echo":
+            continue  # echo = the other side picked up by the mic (system-audio mode)
         lines.append(f"{'Me' if t['speaker'] == 'me' else 'Them'}: {t['text_en']}")
         for g in t.get("suggestions", []):
             lines.append(f"    [suggested reply ({g['tone']})]: {g['en']}")

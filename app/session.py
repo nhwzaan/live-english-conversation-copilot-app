@@ -15,6 +15,8 @@ Wire protocol (JSON text frames):
 """
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import logging
@@ -163,6 +165,19 @@ _STOPWORDS = frozenset(
 )
 
 
+def _echo_match(a: str, b: str) -> bool:
+    """Same speech captured on both channels? Web Speech (mic) and the audio model (system)
+    transcribe slightly differently and may cut the utterance at different points, so
+    accept either overall similarity or one transcript mostly containing the other."""
+    wa, wb = _words(a), _words(b)
+    if min(len(wa), len(wb)) < 4:
+        return False
+    if SequenceMatcher(None, wa, wb, autojunk=False).ratio() >= 0.6:
+        return True
+    sa, sb = set(wa), set(wb)
+    return len(sa & sb) / min(len(sa), len(sb)) >= 0.75
+
+
 def _content_words(s: str) -> set[str]:
     return {w for w in _words(s) if w not in _STOPWORDS and len(w) > 1}
 
@@ -211,7 +226,16 @@ class LiveSession:
         self.turn_speaker = ""
         self.turn_en = ""
         self.turn_end_ms = 0.0
-        self.utt: Utterance | None = None
+        self.utts: dict[str, Utterance] = {}  # in-progress utterances by client id
+        # input mode: "mic" (one mic hears both sides; speaker guessed) or "system"
+        # (mic = the user, system audio = the other side; speaker by source)
+        self.mode = "mic"
+        self.sys_queue: asyncio.Queue | None = None
+        self.sys_task: asyncio.Task | None = None
+        self.recent_mic: list[tuple[float, str, int]] = []  # (time, text, turn_id)
+        self.recent_sys: list[tuple[float, str, int]] = []
+        self.echo_hits: list[float] = []
+        self.echo_warned_at = 0.0
         # help (translation + suggestions)
         self.help_task: asyncio.Task | None = None
         self.shown: list[tuple[float, set[str]]] = []
@@ -264,7 +288,7 @@ class LiveSession:
         except WebSocketDisconnect:
             pass
         finally:
-            for t in (self.help_task, self.warm_task):
+            for t in (self.help_task, self.warm_task, self.sys_task):
                 if t:
                     t.cancel()
             log.info("Session %s connection closed", self.sid)
@@ -298,13 +322,19 @@ class LiveSession:
                 st["recv"], st["text"] = now, text
             while len(self.timings) > 50:
                 self.timings.pop(next(iter(self.timings)))
-            await self.on_text(
+            turn_id = await self.on_text(
                 uid,
                 text,
                 float(cmd.get("t_start") or now),
                 float(cmd.get("t_end") or cmd.get("t_last_word") or now),
                 final,
             )
+            if final and turn_id and self.mode == "system":
+                await self.note_channel("mic", text, turn_id)
+        elif kind == "mode":
+            await self.set_mode(str(cmd.get("mode") or "mic"))
+        elif kind == "sys_audio":
+            self.enqueue_sys_audio(cmd)
         elif kind == "timing":
             if line := self.log_timing(cmd):
                 await self.send({"type": "timing_line", "uid": cmd.get("uid"), "line": line})
@@ -336,6 +366,8 @@ class LiveSession:
         almost certainly the user reading it out. Otherwise assume the other person."""
         if self.force_speaker:
             return self.force_speaker
+        if self.mode == "system":
+            return "me"  # text utterances come from the mic; the other side is system audio
         uniq = _content_words(text)
         if len(uniq) >= 2:
             cutoff = time.time() - SUGGESTION_MEMORY_S
@@ -345,17 +377,27 @@ class LiveSession:
                     return "me"
         return "them"
 
-    async def on_text(self, uid: str, text: str, t_start: float, t_end: float, final: bool) -> None:
-        """Handles both speculative drafts (interim text stable for SPECULATIVE_MS) and finals.
-        The LLM is fired on the first draft; the final keeps that answer unless the text
-        changed materially, in which case the call is cancelled and fired again."""
+    async def on_text(
+        self,
+        uid: str,
+        text: str,
+        t_start: float,
+        t_end: float,
+        final: bool,
+        speaker: str | None = None,
+        fire_help: bool = True,
+    ) -> int | None:
+        """Handles speculative drafts (interim text stable for SPECULATIVE_MS), finals, and
+        system-audio segments (speaker given by source). The LLM is fired on the first draft;
+        the final keeps that answer unless the text changed materially, in which case the
+        call is cancelled and fired again. Returns the turn id."""
         text = text.strip()
         if not text:
-            return
-        u = self.utt if self.utt and self.utt.uid == uid else None
+            return None
+        u = self.utts.get(uid)
         if u is None:
             # New utterance: place it in the current turn or start a new one.
-            speaker = self.guess_speaker(text)
+            speaker = speaker or self.guess_speaker(text)
             new_turn = (
                 self.turn_id is None
                 or speaker != self.turn_speaker
@@ -366,23 +408,29 @@ class LiveSession:
                 self.turn_id = db.add_turn(self.sid, speaker, text, "")
             else:
                 base = self.turn_en
-            u = self.utt = Utterance(uid, self.turn_id, speaker, base, text)
+            u = self.utts[uid] = Utterance(uid, self.turn_id, speaker, base, text)
         u.text = text
-        self.turn_en = f"{u.base} {text}".strip()
-        db.update_turn(u.turn_id, self.turn_en, None)
+        turn_text = f"{u.base} {text}".strip()
+        if u.turn_id == self.turn_id:
+            self.turn_en = turn_text
+        db.update_turn(u.turn_id, turn_text, None)
         self.turn_end_ms = max(self.turn_end_ms, t_end)
         await self.send(
             {
                 "type": "turn",
                 "turn_id": u.turn_id,
                 "speaker": u.speaker,
-                "en": self.turn_en,
+                "en": turn_text,
                 "base": u.base,
                 "uid": uid,
                 "final": final,
             }
         )
+        if final:
+            self.utts.pop(uid, None)
         st = self.timings.get(uid, {})
+        if not fire_help:
+            return u.turn_id
         if u.speaker == "them":
             if u.fired_text is None:
                 if final:
@@ -394,10 +442,11 @@ class LiveSession:
                 self.fire(u, text)
             elif final:
                 st.setdefault("spec", "hit")
-        elif self.help_task and not self.help_task.done():
-            self.help_task.cancel()  # user is answering; stop generating
-        if final:
-            self.utt = None
+        elif self.help_task and not self.help_task.done() and self.mode == "mic":
+            # User is answering; stop generating. (Not in system mode: there the mic only
+            # ever hears the user, and the other side may still be talking.)
+            self.help_task.cancel()
+        return u.turn_id
 
     def fire(self, u: Utterance, text: str) -> None:
         u.fired_text = text
@@ -412,6 +461,139 @@ class LiveSession:
         await self.send({"type": "speaker_set", "turn_id": turn_id, "speaker": speaker})
         if speaker == "them":
             self.schedule_help(turn_id)
+
+    # --- system-audio mode (Teams desktop audio via screen share) --------------------
+
+    async def set_mode(self, mode: str) -> None:
+        self.mode = "system" if mode == "system" else "mic"
+        if self.mode == "system" and self.sys_task is None:
+            self.sys_queue = asyncio.Queue(maxsize=8)
+            self.sys_task = asyncio.create_task(self.sys_worker())
+        log.info("Session %s input mode: %s", self.sid, self.mode)
+        await self.send({"type": "mode", "mode": self.mode})
+
+    def enqueue_sys_audio(self, cmd: dict[str, Any]) -> None:
+        if self.mode != "system" or self.sys_queue is None:
+            return
+        try:
+            wav = base64.b64decode(cmd["wav_b64"])
+        except (KeyError, ValueError, binascii.Error):
+            return
+        seg = {
+            "uid": str(cmd.get("uid") or uuid.uuid4().hex[:8]),
+            "wav": wav,
+            "t_start": float(cmd.get("t_start") or 0),
+            "t_end": float(cmd.get("t_end") or 0),
+            "a_srv": float(cmd.get("t_end_srv") or llm.now_ms()),
+            "complete": bool(cmd.get("complete", True)),
+            "recv": llm.now_ms(),
+        }
+        try:
+            self.sys_queue.put_nowait(seg)
+        except asyncio.QueueFull:
+            # Transcription can't keep up (slow API): drop the oldest pending segment.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self.sys_queue.get_nowait()
+            self.sys_queue.put_nowait(seg)
+            log.warning("System-audio queue full; dropped oldest segment")
+
+    async def sys_worker(self) -> None:
+        """Segments are transcribed one at a time, in order, so they append to turns in the
+        order they were spoken."""
+        assert self.sys_queue is not None
+        while True:
+            seg = await self.sys_queue.get()
+            try:
+                await self.process_sys_segment(seg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - keep the worker alive
+                log.warning("System-audio segment failed: %s", e)
+                await self.send({"type": "error", "message": f"System audio: {e}"})
+            finally:
+                seg["wav"] = b""  # audio is not kept after transcription
+
+    async def process_sys_segment(self, seg: dict[str, Any]) -> None:
+        uid = seg["uid"]
+        st: dict[str, Any] = {"source": "system", "recv": seg["recv"], "a": seg["a_srv"]}
+        st["audio_s"] = round((len(seg["wav"]) - 44) / 32000, 1)
+        await self.send({"type": "sys_status", "pending": self.sys_queue.qsize() + 1})
+        en, vi = await llm.transcribe_segment(seg["wav"], st)
+        await self.send({"type": "sys_status", "pending": self.sys_queue.qsize()})
+        if not en:
+            log.info("SYSAUDIO %s no speech in %.1fs segment (dropped)", uid[:8], st["audio_s"])
+            return
+        st["text"] = en
+        self.timings[uid] = st
+        while len(self.timings) > 50:
+            self.timings.pop(next(iter(self.timings)))
+        turn_id = await self.on_text(
+            uid, en, seg["t_start"], seg["t_end"], True, speaker="them", fire_help=False
+        )
+        if not turn_id:
+            return
+        if vi:
+            await self.send({"type": "translation", "turn_id": turn_id, "vi": vi})
+            st["tr_sent"] = llm.now_ms()
+            db.update_turn(turn_id, None, vi)
+        await self.note_channel("sys", en, turn_id)
+        if seg["complete"]:
+            # The other person paused: the utterance is complete, fire suggestions.
+            self.schedule_help(turn_id, uid)
+        else:
+            st["incomplete"] = True  # cut mid-speech; suggestions wait for the rest
+            self.log_sys_timing(uid)
+
+    # Echo guard: without headphones, Teams' audio also reaches the mic and Web Speech
+    # transcribes it as the user. Same words on both channels within a few seconds = echo.
+    ECHO_WINDOW_S = 20
+    ECHO_HITS_TO_WARN = 2
+
+    async def note_channel(self, channel: str, text: str, turn_id: int) -> None:
+        now = time.time()
+        if channel == "mic":
+            mine, other = self.recent_mic, self.recent_sys
+        else:
+            mine, other = self.recent_sys, self.recent_mic
+        mine.append((now, text, turn_id))
+        for lst in (self.recent_mic, self.recent_sys):
+            lst[:] = [x for x in lst if now - x[0] <= self.ECHO_WINDOW_S]
+        for _, other_text, other_turn in other:
+            if not _echo_match(text, other_text):
+                continue
+            mic_turn = turn_id if channel == "mic" else other_turn
+            db.set_turn_speaker(mic_turn, "echo")
+            await self.send({"type": "speaker_set", "turn_id": mic_turn, "speaker": "echo"})
+            self.echo_hits = [t for t in self.echo_hits if now - t <= 120] + [now]
+            log.info(
+                "ECHO mic turn %s duplicates system audio (hits=%d)", mic_turn, len(self.echo_hits)
+            )
+            if len(self.echo_hits) >= self.ECHO_HITS_TO_WARN and now - self.echo_warned_at > 60:
+                self.echo_warned_at = now
+                await self.send({"type": "echo_warning"})
+            break
+
+    def log_sys_timing(self, uid: str) -> None:
+        st = self.timings.get(uid)
+        if not st or st.get("logged"):
+            return
+        st["logged"] = True
+        a = st["a"]
+
+        def rel(k: str) -> str:
+            v = st.get(k)
+            return f"{v - a:+6.0f}" if isinstance(v, int | float) else "     -"
+
+        text = st["text"] if len(st["text"]) <= 40 else st["text"][:37] + "..."
+        total = f"{st['s1_srv'] - a:.0f}ms" if st.get("s1_srv") else "-"
+        log.info(
+            f"SYSAUDIO {uid[:8]} {chr(34) + text + chr(34):<42} | audio {st['audio_s']}s | "
+            f"a seg_end {rel('a')} | recv {rel('recv')} | tx_req {rel('tx_req')} | "
+            f"tx_1st_token {rel('tx_d')} | E {rel('tx_en')} | T {rel('tx_vi')} | "
+            f"c llm_req {rel('c')} | d 1st_token {rel('d')} | 1st_sugg(srv) {rel('s1_srv')} | "
+            f"total seg_end->sugg {total} prov={st.get('prov', '-')} "
+            f"{'incomplete(no suggestions yet)' if st.get('incomplete') else ''}".rstrip()
+        )
 
     # --- translation + suggestions (one Gemini call) -----------------------------
 
@@ -515,6 +697,8 @@ class LiveSession:
                 "total_ms": int((time.monotonic() - t0) * 1000),
             }
         )
+        if stamps is not None and stamps.get("source") == "system":
+            self.log_sys_timing(uid)
 
     # --- latency instrumentation ----------------------------------------------------
 

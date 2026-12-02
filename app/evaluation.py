@@ -182,8 +182,8 @@ async def evaluate_text(
     lines, mine = [], []
     for t in session["turns"]:
         text = t["text_en"].strip()
-        if not text:
-            continue
+        if not text or t["speaker"] == "echo":
+            continue  # echo = the other side picked up by the mic, not the user speaking
         if t["speaker"] == "me":
             mine.append(text)
             lines.append(f"ME: {text}")
