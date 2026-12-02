@@ -2,6 +2,7 @@
 import { renderHistory } from "./history.js";
 import { createSTT, sttSupported } from "./stt.js";
 import * as clips from "./clips.js";
+import * as sysaudio from "./sysaudio.js";
 
 const $ = (sel) => document.querySelector(sel);
 const el = (tag, cls, text) => {
@@ -119,6 +120,7 @@ function handle(m) {
       S.specMs = m.speculative_ms || 0;
       S.reconnectAttempt = 0;
       if (S.forceMe) send({ type: "force_speaker", speaker: "me" });
+      send({ type: "mode", mode: S.activeMode });
       for (const u of S.outbox.splice(0)) S.ws.send(JSON.stringify(u));
       startPing();
       if (!m.llm_configured) showNotice("GEMINI_API_KEY is not set: no translation or suggestions.");
@@ -179,6 +181,12 @@ function handle(m) {
       break;
     case "error":
       showNotice(m.message);
+      break;
+    case "sys_status":
+      $("#sys-status").textContent = m.pending ? `Them: transcribing system audio… (${m.pending})` : "";
+      break;
+    case "echo_warning":
+      $("#echo-hint").hidden = false;
       break;
   }
   refreshStatus();
@@ -317,7 +325,8 @@ function setTurnSpeaker(turnId, speaker, node) {
   if (!node) return;
   node.dataset.speaker = speaker;
   node.classList.toggle("me", speaker === "me");
-  node.querySelector(".chip").textContent = speaker === "me" ? "Me" : "Them";
+  node.querySelector(".chip").textContent =
+    speaker === "me" ? "Me" : speaker === "echo" ? "Echo (Teams via mic)" : "Them";
 }
 
 // ---------------------------------------------------------------- suggestion cards
@@ -515,6 +524,18 @@ async function start() {
     showNotice("Microphone needs HTTPS or localhost. See README (python run.py --https).");
     return;
   }
+  // System-audio mode: ask for the screen/audio share first, while the Start click still
+  // counts as a user gesture. Cancel or no audio -> fall back to mic mode with a notice.
+  S.activeMode = "mic";
+  if (S.mode === "system") {
+    try {
+      await startSystem();
+      S.activeMode = "system";
+    } catch (e) {
+      showNotice(`System audio unavailable (${e.message}). Using Mic mode.`);
+      renderMode("mic");
+    }
+  }
   S.running = true;
   S.sessionId = null;
   S.outbox = [];
@@ -544,6 +565,10 @@ function stop() {
   S.stt?.stop(); // flushes any half-finished utterance first
   S.stt = null;
   clips.stopClips(); // releases the second mic stream; recorded clips stay in memory
+  sysaudio.stopSystemAudio();
+  S.activeMode = "mic";
+  renderMode(S.mode);
+  $("#sys-status").textContent = "";
   S.running = false;
   clearTimeout(S.reconnectTimer);
   clearInterval(S.pingTimer);
@@ -596,6 +621,86 @@ $("#pron-toggle").onclick = async () => {
     else clips.stopClips();
   }
 };
+// ---------------------------------------------------------------- input mode
+// "mic": one mic hears both sides, speaker guessed. "system": Teams audio via screen share
+// (= Them, transcribed server-side, higher latency) + mic via Web Speech (= Me).
+const MODE_HINTS = {
+  mic: "Mic hears both sides; who spoke is guessed. Fastest.",
+  system:
+    'Teams desktop: on Start pick "Entire screen" and tick "Also share system audio". ' +
+    "Higher latency (~2-4 s). Headphones are fine.",
+};
+
+function storedMode() {
+  try { return localStorage.getItem("inputMode") === "system" ? "system" : "mic"; } catch { return "mic"; }
+}
+function storeMode(m) {
+  try { localStorage.setItem("inputMode", m); } catch { /* private mode etc. */ }
+}
+
+// Show a mode in the switcher (the active one while running, else the chosen one).
+function renderMode(m) {
+  document.querySelectorAll(".seg [data-mode]").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.mode === m)),
+  );
+  $("#mode-hint").textContent = MODE_HINTS[m];
+  $("#me-toggle").disabled = m === "system"; // speaker comes from the source in this mode
+}
+
+async function startSystem() {
+  await sysaudio.startSystemAudio({
+    onSegment: (seg) => {
+      send({
+        type: "sys_audio", uid: newUid(), wav_b64: seg.wavB64, complete: seg.complete,
+        t_start: seg.tStart, t_end: seg.tEnd, t_end_srv: seg.tEnd + S.clockOffset,
+      });
+    },
+    onEnded: (reason) => {
+      // The user clicked "Stop sharing" (or the share died): keep going on the mic.
+      S.activeMode = "mic";
+      renderMode("mic");
+      send({ type: "mode", mode: "mic" });
+      $("#sys-status").textContent = "";
+      showNotice(`${reason[0].toUpperCase()}${reason.slice(1)}: switched to Mic mode.`);
+    },
+  });
+}
+
+document.querySelectorAll(".seg [data-mode]").forEach((b) => {
+  b.onclick = async () => {
+    const m = b.dataset.mode;
+    S.mode = m;
+    storeMode(m);
+    renderMode(m);
+    if (!S.running || m === S.activeMode) return;
+    if (m === "system") {
+      try {
+        await startSystem(); // this click is the user gesture getDisplayMedia needs
+        S.activeMode = "system";
+        send({ type: "mode", mode: "system" });
+      } catch (e) {
+        renderMode("mic");
+        showNotice(`System audio unavailable (${e.message}). Staying in Mic mode.`);
+      }
+    } else {
+      sysaudio.stopSystemAudio();
+      S.activeMode = "mic";
+      send({ type: "mode", mode: "mic" });
+      $("#sys-status").textContent = "";
+    }
+  };
+});
+$("#echo-dismiss").onclick = () => ($("#echo-hint").hidden = true);
+
+S.mode = sysaudio.sysAudioSupported() ? storedMode() : "mic";
+S.activeMode = "mic";
+if (!sysaudio.sysAudioSupported()) {
+  const b = document.querySelector('.seg [data-mode="system"]');
+  b.disabled = true;
+  b.title = "This browser can't share system audio (use desktop Chrome or Edge)";
+}
+renderMode(S.mode);
+
 if (!clips.clipsSupported()) {
   $("#pron-toggle").disabled = true;
   $("#pron-toggle").title = "This browser can't record audio (no MediaRecorder)";

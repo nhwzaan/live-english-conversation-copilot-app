@@ -81,7 +81,7 @@ h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; margi
 .live {
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-rows: minmax(0, 1fr) auto auto auto;
   gap: 10px;
   padding: 10px var(--gutter) 0;
 }
@@ -182,10 +182,10 @@ mark.fill {
 @media (min-width: 900px) {
   .live {
     grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
   }
   .suggestions-pane { max-height: none; }
-  .controls { grid-column: 1 / -1; }
+  .controls, .modebar { grid-column: 1 / -1; }
 }
 
 /* ---------- history ---------- */
@@ -244,3 +244,21 @@ figure.spark svg { width: 100%; height: auto; display: block; overflow: visible;
 .spark .pt.current .dot { r: 5; }
 .spark .hit { fill: transparent; }
 .spark .pt:hover .dot { r: 6; }
+
+/* ---------- input mode (Mic / System audio) ---------- */
+.modebar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+.seg button {
+  font: inherit; font-size: 0.85rem; font-weight: 600; border: 0; background: var(--surface);
+  color: var(--muted); padding: 8px 14px; min-height: 40px; cursor: pointer;
+}
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
+.seg button:disabled { opacity: 0.5; cursor: default; }
+#mode-hint { flex: 1 1 240px; }
+#sys-status { color: var(--warn); }
+.echo-hint {
+  flex: 1 1 100%; display: flex; gap: 10px; align-items: center; justify-content: space-between;
+  padding: 8px 12px; border-radius: 10px; border: 1px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, var(--surface));
+}
+.turn[data-speaker="echo"] { opacity: 0.55; text-decoration: line-through; align-self: flex-end; }
